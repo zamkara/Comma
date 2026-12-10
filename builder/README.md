@@ -1,0 +1,36 @@
+# Comma image builder (fork)
+
+This fork publishes multi-arch (amd64, arm64) self-host images to GHCR.
+
+| Image | Base |
+|---|---|
+| `ghcr.io/zamkara/comma-comma` | Upstream `systems/Dockerfile` runtime stage (Debian slim) |
+| `ghcr.io/zamkara/comma-web` | `distroless/static:debug-nonroot` + Caddy |
+| `ghcr.io/zamkara/comma-minio` | `distroless/static:debug` |
+| `ghcr.io/zamkara/comma-mc` | `distroless/static:debug` |
+
+Tags: `latest`, `sha-<commit>`, `<YYYYMMDD>`. Layers use zstd compression.
+Pull needs Docker 23+ or containerd 1.7+.
+
+## Workflows
+
+- `sync-upstream.yml` runs every day. It merges `AFK-surf/Comma` `main`.
+  If upstream changed, it pushes the merge and starts a build.
+- `build-release.yml` builds each image on native amd64 and arm64 runners.
+  It does not use QEMU. You can also start it manually.
+
+If upstream changes `.github/workflows`, add a `SYNC_TOKEN` secret.
+Use a PAT with `repo` and `workflow` scopes.
+
+## Domain
+
+The images do not contain a domain. The Web image writes `COMMA_API_URL`
+into the Web and Admin bundles when the container starts.
+Set the domain in `.env` with the other `COMMA_*_URL` variables.
+
+## Deploy
+
+```sh
+docker compose -f compose.yaml -f builder/compose.ghcr.yaml pull
+docker compose -f compose.yaml -f builder/compose.ghcr.yaml up -d
+```
