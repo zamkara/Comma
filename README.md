@@ -1,5 +1,15 @@
 # Comma
 
+> **Fork notice (zamkara/Comma):** this fork publishes multi-arch
+> (amd64, arm64) self-host images to GHCR. Install or update on a Linux server
+> with one command:
+>
+> ```sh
+> curl -fsSL https://raw.githubusercontent.com/zamkara/Comma/main/builder/install.sh | bash
+> ```
+>
+> See [builder/README.md](builder/README.md) for details.
+
 ### The sessionless, relentless personal agent.
 
 [![Comma: the open-source, sessionless, relentless personal agent for macOS and Web](.github/assets/readme-banner.webp)](https://comma.surf/download)
