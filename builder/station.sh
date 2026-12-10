@@ -38,7 +38,7 @@ add)
   case "$origin" in *localhost*|*127.0.0.1*) hostnet=yes ;; esac
   cs=0; [ -n "$csport" ] && cs=1
   image="comma-station:$distro"; [ "$cs" = 1 ] && image="$image-code"
-  $docker image inspect "$image" >/dev/null 2>&1 || $docker build --build-arg BASE="$(base_for "$distro")" \
+  $docker build -q --build-arg BASE="$(base_for "$distro")" \
     --build-arg WITH_CODE_SERVER="$cs" -t "$image" "$here/station"
   set -- run -d --name "comma-station-$name" --hostname "$name" --restart unless-stopped \
     --label comma.station=1 --cpus "$cpus" --memory "$memory" \
@@ -55,7 +55,7 @@ add)
   [ -n "$hostnet" ] && set -- "$@" --network host
   $docker "$@" "$image" >/dev/null
   [ -n "$shared" ] && $docker exec -u 0 "comma-station-$name" chown station /srv/shared 2>/dev/null || true
-  [ -n "$csport" ] && echo "code-server: http://localhost:$csport  password: $cspass (shown once)"
+  [ -n "$csport" ] && echo "code-server: http://localhost:$csport  password: $cspass (also in ~/.config/code-server/config.yaml)"
   echo "Started comma-station-$name. Follow enrollment with: $0 logs $name"
   ;;
 list) $docker ps -a --filter label=comma.station=1 --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' ;;

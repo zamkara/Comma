@@ -16,11 +16,17 @@ if [ -f "$data/station.pid" ]; then
   sleep 2
   rm -f "$data/station.pid"
 fi
-# Optional code-server on CODE_SERVER_PORT, protected by CODE_SERVER_PASSWORD.
+# Optional code-server on CODE_SERVER_PORT. The password lives only in
+# ~/.config/code-server/config.yaml, so the user and agents read one source.
 if [ -n "${CODE_SERVER_PORT:-}" ] && command -v code-server >/dev/null; then
   : "${CODE_SERVER_PASSWORD:?Set CODE_SERVER_PASSWORD}"
+  mkdir -p "$HOME/.config/code-server"
+  umask 077
+  printf 'bind-addr: %s:%s\nauth: password\npassword: %s\ncert: false\n' \
+    "${CODE_SERVER_BIND:-0.0.0.0}" "$CODE_SERVER_PORT" "$CODE_SERVER_PASSWORD" > "$HOME/.config/code-server/config.yaml"
+  chmod 600 "$HOME/.config/code-server/config.yaml"; umask 022
+  unset CODE_SERVER_PASSWORD
   dir=$HOME; [ -d /srv/shared ] && dir=/srv/shared
-  PASSWORD="$CODE_SERVER_PASSWORD" code-server --auth password --bind-addr "${CODE_SERVER_BIND:-0.0.0.0}:$CODE_SERVER_PORT" \
-    --disable-telemetry "$dir" >> "$HOME/code-server.log" 2>&1 &
+  code-server --disable-telemetry "$dir" >> "$HOME/code-server.log" 2>&1 &
 fi
 exec "$bin" start
