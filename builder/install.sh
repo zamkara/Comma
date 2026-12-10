@@ -172,13 +172,20 @@ if [ "$configure" = y ]; then
 
   echo
   bold "Model provider"
-  echo "  Users can sign in with their own Codex or Claude subscription inside Comma."
-  echo "  An instance model is an optional pay-per-use API key shared by the instance."
-  if confirm "Configure an instance model API key now?" n; then
+  echo "  Comma needs an instance model to prepare each workspace."
+  echo "  It accepts any OpenAI-compatible endpoint (OpenAI, OpenRouter, Gemini, Groq, Ollama)."
+  echo "  Without an API key, the installer stores a placeholder key: workspaces start,"
+  echo "  and each user signs in with a ChatGPT or Claude plan in Settings > Model & API."
+  echo "  Features that call the instance model then fail until you set a real key."
+  if confirm "Do you have an API key for a model provider?" y; then
     ask LLM_URL "Base URL" "https://api.openai.com/v1"
     ask LLM_PROTOCOL "Protocol" "chat_completions"
-    ask LLM_MODEL "Model ID" "gpt-4.1"
-    ask_secret LLM_KEY "API key"
+    ask_required LLM_MODEL "Model ID" "gpt-4.1"
+    while :; do
+      ask_secret LLM_KEY "API key"
+      [ -n "$LLM_KEY" ] && break
+      echo "  The API key is required. Answer No to the previous question if you have none."
+    done
     ask LLM_CTX "Context tokens" "128000"
     ask LLM_MAX "Max output tokens" "8192"
     set_env COMMA_LLM_BASE_URL "$LLM_URL"
@@ -187,6 +194,9 @@ if [ "$configure" = y ]; then
     set_env COMMA_LLM_API_KEY "$LLM_KEY"
     set_env COMMA_LLM_CONTEXT_TOKENS "$LLM_CTX"
     set_env COMMA_LLM_MAX_TOKENS "$LLM_MAX"
+  else
+    set_env COMMA_LLM_API_KEY placeholder
+    info "Stored a placeholder key. Sign in with a ChatGPT or Claude plan after login."
   fi
   ask_secret EXA "Exa API key for web search (optional)"
   set_env COMMA_EXA_API_KEY "$EXA"
@@ -221,7 +231,18 @@ if [ "$configure" = y ]; then
 fi
 
 # ---- Start ----------------------------------------------------------------
+if ! grep -Eq '^COMMA_LLM_API_KEY=.+' .env; then
+  echo
+  echo "  COMMA_LLM_API_KEY is empty, so workspaces cannot be prepared."
+  echo "  Run the installer again and reconfigure, or set the key in $DIR/.env."
+  confirm "Continue anyway?" n || exit 1
+fi
 COMPOSE="$DOCKER compose -f compose.yaml -f builder/compose.ghcr.yaml"
+# compose.local.yaml holds host-specific overrides (for example DNS) and survives updates.
+if [ -f compose.local.yaml ]; then
+  COMPOSE="$COMPOSE -f compose.local.yaml"
+  info "Using compose.local.yaml"
+fi
 echo
 bold "Pulling images"
 $COMPOSE pull
