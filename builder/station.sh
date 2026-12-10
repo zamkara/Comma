@@ -1,6 +1,6 @@
 #!/bin/sh
 # Manage isolated per-user Comma stations as containers.
-#   station.sh add <name> --token <token> [--distro ubuntu|debian|fedora|alpine|arch] [--shared]
+#   station.sh add <name> --token <token> [--distro debian|ubuntu|fedora|alpine|arch] [--shared]
 #              [--cpus 2] [--memory 4g] [--origin URL] [--host-network]
 #   station.sh list | logs <name> | shell <name> | rm <name> [--purge]
 # Each station gets a private volume (comma-station-<name>). --shared mounts the
@@ -25,7 +25,7 @@ cmd=${1:-}; [ $# -gt 0 ] && shift
 case "$cmd" in
 add)
   name=${1:-}; [ -n "$name" ] || die "missing name"; shift; valid_name "$name"
-  token=""; distro=ubuntu; shared=""; cpus=2; memory=4g; origin=$(origin_default); hostnet=""
+  token=""; distro=debian; shared=""; cpus=2; memory=4g; origin=$(origin_default); hostnet=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --token) token=$2; shift 2 ;; --distro) distro=$2; shift 2 ;; --shared) shared=yes; shift ;;

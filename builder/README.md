@@ -65,12 +65,12 @@ Each user can have an isolated station container. The agent in that user's works
 2. Run:
 
    ```sh
-   builder/station.sh add alice --token <token> --distro ubuntu --shared
+   builder/station.sh add alice --token <token> --shared
    ```
 
 - Each station has its own volume, `comma-station-<name>`, mounted at `/home/station`.
 - `--shared` mounts the `comma-station-shared` volume at `/srv/shared` for files shared between stations.
-- Distros: `ubuntu`, `debian`, `fedora`, `alpine`, `arch`. Limits: `--cpus` (default 2), `--memory` (default 4g).
+- Distros: `debian` (default), `ubuntu`, `fedora`, `alpine`, `arch`. Limits: `--cpus` (default 2), `--memory` (default 4g).
 - When the API URL is on localhost, the station uses the host network so that it can reach Comma.
 - Other commands: `station.sh list`, `logs <name>`, `shell <name>`, `rm <name> [--purge]`.
 

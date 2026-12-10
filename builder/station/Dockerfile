@@ -1,6 +1,6 @@
 # One isolated Comma station per user. Build with a distro base, for example:
-#   docker build --build-arg BASE=debian:12 -t comma-station:debian builder/station
-ARG BASE=ubuntu:24.04
+#   docker build --build-arg BASE=ubuntu:24.04 -t comma-station:ubuntu builder/station
+ARG BASE=debian:12
 FROM ${BASE}
 RUN set -eu; \
     if command -v apt-get >/dev/null; then \
