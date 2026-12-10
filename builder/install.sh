@@ -3,8 +3,10 @@
 #
 #   curl -fsSL https://raw.githubusercontent.com/zamkara/Comma/main/builder/install.sh | bash
 #
-# Run it again to update: it keeps the existing .env unless you choose to
-# reconfigure, then pulls the images and restarts the stack.
+# Everything runs rootless with Podman. Run as root, the script creates the
+# user "comma" and continues as that user; run as a normal user, it installs
+# for that user. Run it again to update: it keeps the existing .env unless you
+# choose to reconfigure, then pulls the images and restarts the stack.
 set -euo pipefail
 
 REPO_RAW="${COMMA_REPO_RAW:-https://raw.githubusercontent.com/zamkara/Comma/main}"
@@ -14,6 +16,17 @@ FILES=(
   selfhost/configure.py
   selfhost/entrypoint.sh
   .env.example
+  builder/compose.workspaces.yaml
+  builder/drive/cp.sh
+  builder/drive/dp.sh
+  builder/controller/controller.py
+  builder/controller/comma.py
+  builder/controller/podman.py
+  builder/controller/synch.py
+  builder/station.sh
+  builder/station/Dockerfile
+  builder/station/entrypoint.sh
+  builder/station/drive-sync.sh
 )
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -21,7 +34,10 @@ info() { printf '  %s\n' "$*"; }
 die() { printf '\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
 
 # Prompts read from the terminal, so the script also works with `curl | bash`.
-exec 3</dev/tty 2>/dev/null || die "No terminal available. Download the script and run it with bash."
+# When the script continues as the "comma" user, it inherits the terminal on fd 3.
+if [ -z "${COMMA_TTY_INHERITED:-}" ]; then
+  exec 3</dev/tty 2>/dev/null || die "No terminal available. Download the script and run it with bash."
+fi
 
 ask() { # ask VAR "Question" "default"
   local reply
@@ -71,45 +87,77 @@ case "$(uname -m)" in
   *) die "Unsupported architecture $(uname -m). Images exist for amd64 and arm64." ;;
 esac
 [ "$(uname -s)" = Linux ] || die "This installer supports Linux only."
-info "Architecture: $ARCH (Docker pulls the matching image automatically)"
+info "Architecture: $ARCH (Podman pulls the matching image automatically)"
 
-SUDO=""
-[ "$(id -u)" -eq 0 ] || SUDO="sudo"
+install_podman() { # install_podman [sudo]: with the system package manager
+  local p="${1:-}"
+  if command -v apt-get >/dev/null; then $p apt-get update && $p apt-get install -y podman docker-compose-v2 || $p apt-get install -y podman docker-compose
+  elif command -v dnf >/dev/null; then $p dnf install -y podman docker-compose
+  elif command -v pacman >/dev/null; then $p pacman -S --needed --noconfirm podman docker-compose
+  elif command -v zypper >/dev/null; then $p zypper install -y podman docker-compose
+  elif command -v apk >/dev/null; then $p apk add podman docker-cli-compose
+  else die "Install Podman 4.4+ and docker-compose 2.24+ (the Compose CLI, no Docker engine), then run this script again."
+  fi
+}
 
-if ! command -v docker >/dev/null 2>&1; then
+# ---- Root: create the service user and continue as that user ----------------
+if [ "$(id -u)" -eq 0 ]; then
+  SVC_USER="${COMMA_USER:-comma}"
   echo
-  if confirm "Docker is not installed. Install it with the official script (get.docker.com)?" y; then
-    curl -fsSL https://get.docker.com | $SUDO sh
-  else
-    die "Install Docker 23 or later, then run this script again."
+  info "Comma runs rootless. This step creates the user '$SVC_USER' and runs Comma as that user."
+  confirm "Continue?" y || die "Cancelled."
+  command -v podman >/dev/null && command -v docker-compose >/dev/null || install_podman
+  if ! id "$SVC_USER" >/dev/null 2>&1; then
+    useradd -m -s /bin/bash "$SVC_USER"
+    info "Created user $SVC_USER"
   fi
+  # Rootless containers need subordinate ids for the user namespace.
+  grep -q "^$SVC_USER:" /etc/subuid || usermod --add-subuids 200000-265535 "$SVC_USER"
+  grep -q "^$SVC_USER:" /etc/subgid || usermod --add-subgids 200000-265535 "$SVC_USER"
+  # Lingering keeps the user's services (and so Comma) running without a login.
+  loginctl enable-linger "$SVC_USER"
+  uid=$(id -u "$SVC_USER")
+  for _ in $(seq 1 20); do [ -d "/run/user/$uid" ] && break; sleep 1; done
+  [ -d "/run/user/$uid" ] || die "The user manager of $SVC_USER did not start (systemd --user is required)."
+  self=$(mktemp /tmp/comma-install.XXXXXX)
+  curl -fsSL --retry 3 "$REPO_RAW/builder/install.sh" -o "$self"
+  chmod 755 "$self"
+  info "Continuing as $SVC_USER..."
+  cd /
+  exec runuser -u "$SVC_USER" -- env -i HOME="$(getent passwd "$SVC_USER" | cut -d: -f6)" USER="$SVC_USER" \
+    PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$uid" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" COMMA_TTY_INHERITED=1 \
+    COMMA_REPO_RAW="$REPO_RAW" bash "$self"
 fi
 
-DOCKER="docker"
-if ! docker info >/dev/null 2>&1; then
-  if [ -n "$SUDO" ] && $SUDO docker info >/dev/null 2>&1; then
-    DOCKER="$SUDO docker"
-  else
-    die "Cannot reach the Docker daemon. Start Docker, then run this script again."
-  fi
+# ---- Rootless Podman -------------------------------------------------------
+if ! command -v podman >/dev/null 2>&1 || ! command -v docker-compose >/dev/null 2>&1; then
+  echo
+  confirm "Podman or the Compose CLI is missing. Install them with sudo?" y || die "Install Podman 4.4+ and docker-compose 2.24+, then run this script again."
+  install_podman sudo
 fi
-
-docker_major=$($DOCKER version --format '{{.Server.Version}}' | cut -d. -f1)
-[ "$docker_major" -ge 23 ] 2>/dev/null || die "Docker 23 or later is required for zstd image layers (found $($DOCKER version --format '{{.Server.Version}}'))."
-
-compose_version=$($DOCKER compose version --short 2>/dev/null | sed 's/^v//') \
-  || die "Docker Compose v2 is missing. Install the docker-compose-plugin package."
-if [ "$(printf '%s\n2.24.0\n' "$compose_version" | sort -V | head -1)" != 2.24.0 ]; then
-  die "Docker Compose 2.24 or later is required (found $compose_version)."
+[ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] || die "Podman does not run rootless for $(id -un). Check /etc/subuid and /etc/subgid."
+grep -q "^$(id -un):" /etc/subuid || die "$(id -un) has no subordinate ids in /etc/subuid. Run: sudo usermod --add-subuids 200000-265535 --add-subgids 200000-265535 $(id -un)"
+podman_version=$(podman version --format '{{.Client.Version}}')
+[ "$(printf '%s\n4.4.0\n' "$podman_version" | sort -V | head -1)" = 4.4.0 ] || die "Podman 4.4 or later is required (found $podman_version)."
+compose_version=$(docker-compose version --short 2>/dev/null | sed 's/^v//')
+[ "$(printf '%s\n2.24.0\n' "$compose_version" | sort -V | head -1)" = 2.24.0 ] || die "docker-compose 2.24 or later is required (found ${compose_version:-none})."
+# The API socket serves Compose and the station manager. podman-restart starts
+# the containers again after a reboot. Lingering keeps them running without a login.
+systemctl --user enable --now podman.socket >/dev/null 2>&1 || die "Could not start podman.socket for $(id -un) (systemd --user is required)."
+systemctl --user enable podman-restart.service >/dev/null 2>&1 || true
+if [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" != yes ]; then
+  loginctl enable-linger "$(id -un)" 2>/dev/null || sudo loginctl enable-linger "$(id -un)" \
+    || info "Could not enable lingering: Comma stops when $(id -un) logs out."
 fi
-info "Docker $($DOCKER version --format '{{.Server.Version}}'), Compose $compose_version"
+PODMAN_SOCKET="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/podman/podman.sock"
+info "Podman $podman_version (rootless, user $(id -un)), Compose $compose_version"
 
 # ---- Files ----------------------------------------------------------------
 echo
-ask DIR "Install directory" "${COMMA_DIR:-/opt/comma}"
-if [ ! -d "$DIR" ]; then
-  mkdir -p "$DIR" 2>/dev/null || { $SUDO mkdir -p "$DIR" && $SUDO chown "$(id -u):$(id -g)" "$DIR"; }
-fi
+ask DIR "Install directory" "${COMMA_DIR:-$HOME/comma}"
+mkdir -p "$DIR" || die "Cannot create $DIR."
+DIR=$(cd "$DIR" && pwd)
 [ -w "$DIR" ] || die "$DIR is not writable by $(id -un)."
 cd "$DIR"
 
@@ -119,6 +167,8 @@ for f in "${FILES[@]}"; do
   curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors "$REPO_RAW/$f" -o "$f.tmp" || die "Download failed: $REPO_RAW/$f"
   mv "$f.tmp" "$f"
 done
+chmod +x builder/station.sh builder/drive/*.sh
+mkdir -p stations
 info "Downloaded deployment files to $DIR"
 
 # ---- Configuration --------------------------------------------------------
@@ -231,6 +281,28 @@ if [ "$configure" = y ]; then
   fi
 
   echo
+  bold "Drive and stations"
+  echo "  Drive: each workspace gets its own Drive, stored in the local MinIO."
+  if confirm "Enable Drive?" y; then set_env COMMA_DRIVE 1; else set_env COMMA_DRIVE 0; fi
+  echo "  Stations: each workspace gets its own Linux container (Debian) where the agent"
+  echo "  runs commands, with code-server and a shared /srv/shared folder."
+  if confirm "Create a station for every workspace automatically?" y; then
+    set_env COMMA_STATIONS 1
+    ask S_CPUS "  CPUs per station" "2"
+    ask S_MEM "  Memory per station" "4g"
+    ask S_DISK "  Disk quota per station (soft: the station stops above it)" "20G"
+    ask S_SHARED "  Disk quota of /srv/shared" "20G"
+    set_env STATION_CPUS "$S_CPUS"; set_env STATION_MEMORY "$S_MEM"
+    set_env STATION_DISK "$S_DISK"; set_env SHARED_DISK "$S_SHARED"
+    # Dev servers open at <port>-<station>.<domain> (wildcard DNS needed).
+    [ "$MODE" = 1 ] || set_env STATION_PROXY_DOMAIN "$DOMAIN"
+    # Stations reach the Drive control plane through the reverse proxy in public mode.
+    [ "$MODE" = 1 ] || set_env SYNCH_STATION_URL "https://sync.$DOMAIN"
+  else
+    set_env COMMA_STATIONS 0
+  fi
+
+  echo
   bold "Image"
   ask TAG "Image tag (latest, sha-<commit>, or YYYYMMDD)" "latest"
   set_env COMMA_IMAGE_TAG "$TAG"
@@ -241,6 +313,15 @@ if [ "$configure" = y ]; then
   info "Saved $DIR/.env"
 fi
 
+# Host-specific keys follow the current install, also without reconfiguring.
+if [ -f .env ]; then
+  cp .env .env.new
+  set_env COMMA_DIR "$DIR"
+  set_env PODMAN_SOCKET "$PODMAN_SOCKET"
+  mv .env.new .env
+  chmod 600 .env
+fi
+
 # ---- Start ----------------------------------------------------------------
 if ! grep -Eq '^COMMA_LLM_API_KEY=.+' .env; then
   echo
@@ -248,12 +329,16 @@ if ! grep -Eq '^COMMA_LLM_API_KEY=.+' .env; then
   echo "  Run the installer again and reconfigure, or set the key in $DIR/.env."
   confirm "Continue anyway?" n || exit 1
 fi
-COMPOSE="$DOCKER compose -f compose.yaml -f builder/compose.ghcr.yaml"
-# compose.local.yaml holds host-specific overrides (for example DNS) and survives updates.
+COMPOSE="podman compose -f compose.yaml -f builder/compose.ghcr.yaml"
+if ! grep -q '^COMMA_DRIVE=0' .env || ! grep -q '^COMMA_STATIONS=0' .env; then
+  COMPOSE="$COMPOSE -f builder/compose.workspaces.yaml"
+fi
+# compose.local.yaml holds host-specific overrides and survives updates.
 if [ -f compose.local.yaml ]; then
   COMPOSE="$COMPOSE -f compose.local.yaml"
   info "Using compose.local.yaml"
 fi
+export PODMAN_COMPOSE_WARNING_LOGS=false
 echo
 bold "Pulling images"
 $COMPOSE pull
@@ -268,12 +353,11 @@ $COMPOSE up -d --remove-orphans
 wait_healthy() {
   local i
   for i in $(seq 1 60); do
-    [ "$($DOCKER inspect -f '{{.State.Health.Status}}' "$($COMPOSE ps -q comma)" 2>/dev/null)" = healthy ] && return 0
+    [ "$(podman inspect -f '{{.State.Health.Status}}' comma-comma-1 2>/dev/null)" = healthy ] && return 0
     sleep 5
   done
   return 1
 }
-in_comma() { $COMPOSE exec -T comma "$@"; }
 
 echo
 bold "Checking the server"
@@ -282,44 +366,11 @@ if ! wait_healthy; then
   echo "  Read the logs: cd $DIR && $COMPOSE logs --tail 100 comma"
 else
   info "Server is healthy"
-  # The agent calls model providers, so the server needs DNS and internet access.
-  dns_ok=n net_ok=n
-  in_comma curl -s -o /dev/null -m 8 https://api.openai.com && dns_ok=y
-  in_comma curl -s -o /dev/null -m 8 https://1.1.1.1 && net_ok=y
-  if [ "$dns_ok" = y ]; then
+  # The agent calls model providers, so the server needs internet access.
+  if podman exec comma-comma-1 curl -s -o /dev/null -m 8 https://api.openai.com; then
     info "Internet access and DNS work"
-  elif [ "$net_ok" = y ]; then
-    echo "  Containers reach the internet, but DNS does not resolve."
-    if [ -f compose.local.yaml ]; then
-      echo "  Add 'dns: [1.1.1.1, 9.9.9.9]' to the comma and migrate services in"
-      echo "  $DIR/compose.local.yaml, then run this installer again."
-    elif confirm "Write compose.local.yaml with public DNS servers (1.1.1.1, 9.9.9.9)?" y; then
-      cat > compose.local.yaml <<'YAML'
-# Host-specific overrides. The installer keeps this file and includes it.
-# The container engine's DNS cannot reach an upstream resolver on this host.
-services:
-  comma:
-    dns: [1.1.1.1, 9.9.9.9]
-  migrate:
-    dns: [1.1.1.1, 9.9.9.9]
-YAML
-      COMPOSE="$COMPOSE -f compose.local.yaml"
-      $COMPOSE up -d comma
-      wait_healthy || true
-      if in_comma curl -s -o /dev/null -m 8 https://api.openai.com; then
-        info "DNS works now"
-      else
-        echo "  DNS still fails. Check the DNS settings of your container engine."
-      fi
-    fi
   else
-    echo "  Containers cannot reach the internet. A host firewall probably drops"
-    echo "  forwarded traffic. With UFW, add these lines after '# End required lines'"
-    echo "  in /etc/ufw/before.rules, then run 'sudo ufw reload':"
-    echo "    -A ufw-before-forward -i <bridge>+ -j ACCEPT"
-    echo "    -A ufw-before-forward -o <bridge>+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
-    echo "  Use your engine's bridge prefix: docker uses 'br-' and 'docker0', Kiri uses 'kiri'."
-    echo "  Then run this installer again."
+    echo "  The server cannot reach https://api.openai.com. Check the network and DNS of this host."
   fi
 fi
 
@@ -337,10 +388,12 @@ case "$COMMA_PUBLIC_URL" in
     info "  ${COMMA_PUBLIC_URL#https://} -> 127.0.0.1:8080"
     info "  ${COMMA_API_URL#https://} -> 127.0.0.1:8081"
     info "  ${COMMA_ADMIN_URL#https://} -> 127.0.0.1:8082"
+    [ -n "${SYNCH_STATION_URL:-}" ] && info "  ${SYNCH_STATION_URL#https://} -> 127.0.0.1:8090 (Drive for stations)"
     ;;
 esac
 echo
 info "Status:  cd $DIR && $COMPOSE ps"
 info "Logs:    cd $DIR && $COMPOSE logs -f comma"
+info "Stations: $DIR/builder/station.sh list (code-server passwords: ~/.config/code-server/config.yaml in each station)"
 info "Back up the config, postgres, objects, clickhouse, and redis volumes together."
-info "Never run 'docker compose down -v': it deletes the instance."
+info "Never run 'podman compose down -v': it deletes the instance."
