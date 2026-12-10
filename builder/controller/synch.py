@@ -69,7 +69,8 @@ class ControlPlane:
         if not m:
             raise SynchError("no sign-in link from seed-admin")
         path = m.group(0).split("/auth/", 1)[1]
-        self.opener.open(self.base + "/auth/" + path, timeout=15).read()
+        with self.opener.open(self.base + "/auth/" + path, timeout=15) as r:
+            r.read()
         self.csrf = self.get("/api/me")["csrf"]
 
     def call(self, method, path, body=None, token=None):
@@ -84,7 +85,10 @@ class ControlPlane:
         try:
             with self.opener.open(req, timeout=30) as r:
                 raw = r.read()
-                return r.status, (json.loads(raw) if raw[:1] in (b"{", b"[") else raw.decode())
+                try:
+                    return r.status, json.loads(raw)
+                except ValueError:
+                    return r.status, raw.decode(errors="replace")
         except urllib.error.HTTPError as e:
             raw = e.read()
             try:
@@ -116,7 +120,7 @@ class ControlPlane:
         self.assign(slug)
 
     def delete_org(self, slug):
-        self.ok("DELETE", f"/api/orgs/{slug}", allow=(200, 204, 404))
+        self.ok("DELETE", f"/api/orgs/{slug}", {"confirm": slug}, allow=(200, 204, 404))
 
     def member_key(self, slug):
         out = self.ok("POST", f"/api/orgs/{slug}/api-keys", {"name": "comma-drive", "role": "member"})

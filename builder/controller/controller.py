@@ -13,9 +13,12 @@ after STATION_PURGE_DAYS.
 import hashlib
 import json
 import os
+import signal
 import sys
+import threading
 import time
 import traceback
+import urllib.parse
 
 from comma import Comma
 from podman import Podman, PodmanError
@@ -24,7 +27,7 @@ from synch import ControlPlane
 STATE = os.environ.get("CONTROLLER_STATE", "/state/state.json")
 ENV = os.environ.get
 API_URL = ENV("COMMA_API_URL", "http://localhost:8081").rstrip("/")
-LOCAL = any(h in API_URL for h in ("://localhost", "://127.0.0.1"))
+LOCAL = urllib.parse.urlparse(API_URL).hostname in ("localhost", "127.0.0.1", "::1")
 CP_INTERNAL = "http://127.0.0.1:8090"  # what Comma and the data plane use (comma's network)
 CP_STATIONS = ENV("SYNCH_STATION_URL") or CP_INTERNAL  # what stations use
 DRIVE = ENV("COMMA_DRIVE", "1") == "1"
@@ -56,6 +59,8 @@ def short(ws_id):
 def size_kb(text):
     units = {"k": 1, "m": 1024, "g": 1024 ** 2, "t": 1024 ** 3}
     t = text.strip().lower()
+    if len(t) > 2 and t.endswith("b") and t[-2] in units:
+        t = t[:-1]
     return int(float(t[:-1]) * units[t[-1]]) if t and t[-1] in units else int(t)
 
 
@@ -64,27 +69,38 @@ def mem_bytes(text):
 
 
 class Controller:
-    def __init__(self):
+    def __init__(self, stop_event=None):
         self.podman = Podman()
         self.comma = Comma(self.podman)
         self.cp = ControlPlane(self.podman, CP_INTERNAL)
         self.state = self.load()
         self.image = None
+        self.stop_event = stop_event or threading.Event()
 
     # State: one JSON file, readable by this user only (it holds Drive keys).
     def load(self):
         try:
             with open(STATE) as f:
-                return json.load(f)
+                data = json.load(f)
         except FileNotFoundError:
             return {"workspaces": {}}
+        except json.JSONDecodeError as e:
+            raise RuntimeError(f"corrupt state file {STATE}: {e}") from e
+        if not isinstance(data, dict) or not isinstance(data.get("workspaces"), dict):
+            raise RuntimeError(f"invalid state file {STATE}: missing workspaces object")
+        return data
 
     def save(self):
+        parent = os.path.dirname(STATE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
         tmp = STATE + ".tmp"
         old = os.umask(0o077)
         try:
             with open(tmp, "w") as f:
                 json.dump(self.state, f, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, STATE)
         finally:
             os.umask(old)
@@ -97,14 +113,19 @@ class Controller:
             self.state["dp_token"] = self.cp.data_plane_token()
             self.save()
         path = os.path.join(os.path.dirname(STATE), "dp.token")
-        if not os.path.exists(path):
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            tmp = path + ".tmp"
             old = os.umask(0o077)
-            with open(path, "w") as f:
-                f.write(self.state["dp_token"])
-            os.umask(old)
-            os.chown(path, 10001, 10001)  # synch-dp runs as uid 10001
+            try:
+                with open(tmp, "w") as f:
+                    f.write(self.state["dp_token"])
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chown(tmp, 10001, 10001)  # synch-dp runs as uid 10001
+                os.replace(tmp, path)
+            finally:
+                os.umask(old)
         if not self.state.get("drive_default"):
-            self.cp.login()
             if self.comma.set_drive_default(CP_INTERNAL):
                 self.state["drive_default"] = True
                 self.save()
@@ -130,10 +151,13 @@ class Controller:
     def station_image(self):
         """The station image tag, named by a hash of the build context (rebuilt when it changes)."""
         h = hashlib.sha256()
+        h.update(f"WITH_CODE_SERVER={1 if CODE_SERVER else 0}\0".encode())
         for root, _, files in sorted(os.walk(STATION_CONTEXT)):
             for name in sorted(files):
-                with open(os.path.join(root, name), "rb") as f:
-                    h.update(name.encode() + f.read())
+                full = os.path.join(root, name)
+                rel = os.path.relpath(full, STATION_CONTEXT)
+                with open(full, "rb") as f:
+                    h.update(rel.encode() + b"\0" + f.read() + b"\0")
         tag = f"localhost/comma-station:{h.hexdigest()[:12]}"
         if tag == self.image:
             return tag
@@ -190,6 +214,14 @@ class Controller:
     def ensure_station(self, ws, rec):
         name = rec.setdefault("station", "u-" + short(ws["id"]))
         cname = f"comma-station-{name}"
+        limit_kb = size_kb(LIMITS["disk"])
+        if rec.get("quota_stopped"):
+            # Started again only after the admin raises STATION_DISK above the usage (or disables it with 0).
+            if limit_kb > 0 and limit_kb <= rec.get("quota_used_kb", 0):
+                return
+            rec.pop("quota_stopped")
+            self.save()
+            log(f"Quota raised: starting {cname} again")
         info = self.podman.inspect(cname)
         if info is None:
             token = None
@@ -207,14 +239,11 @@ class Controller:
             self.create_station(ws, rec, None)
             return
         running = info["State"]["Running"]
-        if rec.get("quota_stopped"):
-            # Started again only after the admin raises STATION_DISK above the usage.
-            if size_kb(LIMITS["disk"]) <= rec.get("quota_used_kb", 0):
-                return
-            rec.pop("quota_stopped")
-            self.save()
-            log(f"Quota raised: starting {cname} again")
         if not running:
+            if not rec.get("enrolled") and time.time() - rec.get("token_at", 0) > TOKEN_TTL:
+                log(f"Enrollment token expired while {cname} was stopped: recreating")
+                self.podman.remove(cname)
+                return
             self.podman.start(cname)
             return
         if not rec.get("enrolled"):
@@ -225,27 +254,32 @@ class Controller:
                 log(f"Station {name} enrolled")
             elif time.time() - rec.get("token_at", 0) > TOKEN_TTL:
                 # The token expired before enrollment finished: start over with a new one.
+                log(f"Enrollment token expired for {cname}: recreating")
                 self.podman.remove(cname)
                 return
         if DRIVE and rec.get("org") and not rec.get("drive_device"):
             code, nk, _ = self.podman.exec(cname, ["cat", "/home/station/.synch/nk"])
             if code == 0 and nk.strip():
                 self.cp.register_device(rec["org"], name, nk.strip())
-                self.podman.exec(cname, ["touch", "/home/station/.synch/registered"])
-                rec["drive_device"] = True
-                self.save()
-                log(f"Station {name} joined the Drive of {ws['id']}")
+                tcode, _, _ = self.podman.exec(cname, ["touch", "/home/station/.synch/registered"])
+                if tcode == 0:
+                    rec["drive_device"] = True
+                    self.save()
+                    log(f"Station {name} joined the Drive of {ws['id']}")
         self.check_quota(cname, rec)
 
     def check_quota(self, cname, rec):
         """Soft disk quota: a warning file at 90%, a stop above 100%."""
+        limit = size_kb(LIMITS["disk"])
+        if limit <= 0:
+            return
         code, out, _ = self.podman.exec(cname, ["du", "-sxk", "/home/station"])
         if code != 0 or not out.split():
             return
-        used, limit = int(out.split()[0]), size_kb(LIMITS["disk"])
+        used = int(out.split()[0])
         warn = "/home/station/DISK_WARNING.txt"
         if used > limit:
-            self.podman.stop(cname)
+            self.podman.remove(cname)  # only running containers are kept; the home volume stays
             rec["quota_stopped"] = True
             rec["quota_used_kb"] = used
             self.save()
@@ -258,29 +292,35 @@ class Controller:
             self.podman.exec(cname, ["rm", "-f", warn])
 
     # Workspaces that are gone: stop now, purge after the grace period.
-    def retire(self, ws_id, rec):
+    def retire(self, ws_id, rec, drive_ready=False):
         name = rec.get("station")
         now = time.time()
         if not rec.get("inactive_since"):
             rec["inactive_since"] = now
             if name:
-                self.podman.stop(f"comma-station-{name}")
+                self.podman.remove(f"comma-station-{name}")  # the home volume stays until the purge
             self.save()
             log(f"Workspace {ws_id} is not active: station stopped, purge in {PURGE_DAYS:g} days")
         if now - rec["inactive_since"] < PURGE_DAYS * 86400:
+            return
+        if rec.get("org") and DRIVE and not drive_ready:
+            log(f"Deferring purge of {ws_id}: Drive control plane is not ready")
             return
         if name:
             self.podman.remove(f"comma-station-{name}")
             self.podman.remove_volume(f"comma-station-{name}")
         if rec.get("org"):
-            try:
-                self.comma.unbind_drive(rec.get("group", ""))
-            except Exception:
-                pass
-            try:
-                self.cp.delete_org(rec["org"])
-            except Exception as e:  # the org may be gone already
-                log(f"Could not delete Drive org {rec['org']}: {e}")
+            if rec.get("group"):
+                try:
+                    self.comma.unbind_drive(rec["group"])
+                except Exception as e:
+                    log(f"Could not unbind Drive for {ws_id}: {e}")
+            if DRIVE:
+                try:
+                    self.cp.delete_org(rec["org"])
+                except Exception as e:
+                    log(f"Could not delete Drive org {rec['org']}: {e}; will retry")
+                    return
         self.state["workspaces"].pop(ws_id, None)
         self.save()
         log(f"Purged the station and Drive of {ws_id}")
@@ -291,10 +331,13 @@ class Controller:
         known = self.state["workspaces"]
         active = {w["id"]: w for w in workspaces if w["status"] == "active"}
         for ws in active.values():
+            if self.stop_event.is_set():
+                return
             rec = known.setdefault(ws["id"], {})
             rec["group"] = ws["group"]
-            if rec.pop("inactive_since", None):
+            if rec.pop("inactive_since", None) is not None:
                 rec.pop("quota_stopped", None)
+                self.save()
             try:
                 if drive_ready:
                     self.ensure_drive(ws, rec)
@@ -303,29 +346,56 @@ class Controller:
             except Exception as e:
                 log(f"Workspace {ws['id']}: {e}")
         for ws_id in [w for w in known if w not in active]:
+            if self.stop_event.is_set():
+                return
             try:
-                self.retire(ws_id, known[ws_id])
+                self.retire(ws_id, known[ws_id], drive_ready=drive_ready)
             except Exception as e:
                 log(f"Retiring {ws_id}: {e}")
         # Stations whose Workspace this controller does not know (for example a lost state file).
         for c in self.podman.containers("comma.workspace"):
-            ws_id = c["Labels"].get("comma.workspace")
-            if ws_id and ws_id not in known and c["State"] == "running":
-                self.podman.stop(c["Names"][0].lstrip("/"))
-                log(f"Stopped {c['Names'][0]}: its Workspace {ws_id} is unknown")
+            if self.stop_event.is_set():
+                return
+            ws_id = (c.get("Labels") or {}).get("comma.workspace")
+            if ws_id and ws_id not in known:
+                self.podman.remove(c["Names"][0].lstrip("/"))
+                log(f"Removed {c['Names'][0]}: its Workspace {ws_id} is unknown (home volume kept)")
+        self.prune_images()
+
+    def prune_images(self):
+        """Keeps only station images that a running container uses."""
+        used = {c.get("ImageID") for c in self.podman.containers("comma.station") if c["State"] == "running"}
+        for img in self.podman.images("localhost/comma-station"):
+            if img["Id"] not in used and img["Id"].removeprefix("sha256:") not in used:
+                self.podman.remove_image(img["Id"])
+                if self.image in (img.get("RepoTags") or []):
+                    self.image = None  # rebuilt when a station needs it again
 
 
 def main():
-    ctl = Controller()
+    stop_event = threading.Event()
+
+    def handle_signal(signum, _frame):
+        sig_name = signal.Signals(signum).name
+        log(f"Received {sig_name}, stopping")
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    ctl = Controller(stop_event=stop_event)
     log(f"Controller started (drive={DRIVE}, stations={STATIONS}, local={LOCAL})")
-    while True:
+    if DRIVE and STATIONS and not LOCAL and not ENV("SYNCH_STATION_URL"):
+        log("Warning: SYNCH_STATION_URL is unset in public mode; bridge-network stations cannot reach 127.0.0.1:8090")
+    while not stop_event.is_set():
         try:
             ctl.tick()
         except (PodmanError, RuntimeError, OSError) as e:
             log(f"Tick failed: {e}")
         except Exception:
             traceback.print_exc(file=sys.stdout)
-        time.sleep(INTERVAL)
+        stop_event.wait(INTERVAL)
+    log("Controller stopped")
 
 
 if __name__ == "__main__":

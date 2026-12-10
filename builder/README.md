@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/zamkara/Comma/main/builder/install.
 - It downloads the deployment files to `~/comma` (you can change it), asks for the domain, owner email, model provider, SMTP server, Drive, and station limits, and writes `.env`.
 - Workspaces need an instance model key. Without one, the installer stores a placeholder key; users then sign in with a ChatGPT or Claude plan in Settings > Model & API.
 - Put host-specific overrides in `compose.local.yaml` in the install directory. The installer and updates include it.
-- Run the same command again to update. It keeps `.env` unless you choose to reconfigure, and it backs up the old `.env` first.
+- Run the same command again to update. It keeps `.env` unless you choose to reconfigure, backs up the old `.env` first, and restarts the controller to load updated scripts.
 
 Manual commands (in the install directory):
 
@@ -61,13 +61,15 @@ For each active workspace, the controller makes:
 - **`~/Drive` in the station:** synced both ways with the workspace Drive (`builder/station/drive-sync.sh`). Edits and deletions in the station are published. Files from Comma appear within about 15 seconds. A file that Comma deletes is deleted in the station, unless the station changed it.
 
 Limits per station (`.env`): `STATION_CPUS` (2), `STATION_MEMORY` (4g, no swap), `STATION_PIDS` (512) are hard (cgroups).
-`STATION_DISK` (20G) is a soft quota: a warning file at 90%, a stop above the quota. Raise the value to start the station again.
+`STATION_DISK` (20G; set `0` to disable) is a soft quota: a warning file at 90%, a stop above the quota. Raise the value to start the station again.
 
-When a workspace is no longer active (for example, a deleted account), the controller stops its station at once.
-After `STATION_PURGE_DAYS` (7), it deletes the station, its home volume, and its Drive org.
-When the station image changes, the controller recreates the stations and keeps their home volumes.
+When a workspace is no longer active (for example, a deleted account), the controller removes its station container at once and keeps the home volume.
+After `STATION_PURGE_DAYS` (7), it deletes the station, its home volume, its Drive binding, and its Drive org.
+When the station image or `STATION_CODE_SERVER` changes, the controller recreates the stations and keeps their home volumes and code-server passwords.
 
-Public mode: point `sync.<domain>` to `127.0.0.1:8090` in your reverse proxy, so stations reach the Drive control plane.
+Only running containers and the images they use stay on the host. The controller deletes station images that no running station uses. Each install or update deletes stopped Comma containers, unused Comma images, and dangling images.
+
+Public mode: point `sync.<domain>` to `127.0.0.1:8090` in your reverse proxy and set `SYNCH_STATION_URL=https://sync.<domain>`. Bridge-network stations cannot reach `127.0.0.1:8090` directly.
 
 code-server listens on `127.0.0.1:<port>`, from 8443 upwards. The password is in `~/.config/code-server/config.yaml` in the station.
 Dev servers open through code-server, behind its password:

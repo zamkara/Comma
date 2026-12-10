@@ -43,10 +43,12 @@ class Podman:
         if body is not None:
             data = json.dumps(body).encode()
             hdrs["Content-Type"] = "application/json"
-        conn.request(method, url, body=data, headers=hdrs)
-        resp = conn.getresponse()
-        out = resp.read()
-        conn.close()
+        try:
+            conn.request(method, url, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            out = resp.read()
+        finally:
+            conn.close()
         if resp.status >= 400:
             raise PodmanError(resp.status, out.decode(errors="replace"))
         return resp.status, out
@@ -67,6 +69,17 @@ class Podman:
     def containers(self, label):
         return self.json("GET", "/containers/json",
                          query={"all": "true", "filters": json.dumps({"label": [label]})})
+
+    def images(self, reference):
+        return self.json("GET", "/images/json",
+                         query={"filters": json.dumps({"reference": [reference]})})
+
+    def remove_image(self, image_id):
+        try:
+            self.request("DELETE", f"/images/{image_id}")
+        except PodmanError as e:
+            if e.status not in (404, 409):  # 409: still in use
+                raise
 
     def create(self, name, spec):
         return self.json("POST", "/containers/create", body=spec, query={"name": name})["Id"]
@@ -136,5 +149,6 @@ class Podman:
                 msg = json.loads(line)
             except ValueError:
                 continue
-            if msg.get("error"):
-                raise RuntimeError(f"image build failed: {msg['error']}")
+            err = msg.get("error") or (msg.get("errorDetail") or {}).get("message")
+            if err:
+                raise RuntimeError(f"image build failed: {err}")

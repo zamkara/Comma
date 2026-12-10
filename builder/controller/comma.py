@@ -18,9 +18,10 @@ class Comma:
         """Evaluates expr (an Elixir expression returning a JSON-encodable term)."""
         wrapped = f'IO.puts("JSON:" <> Jason.encode!(({expr})))'
         code, out, err = self.podman.exec(CONTAINER, ["sh", "-c", _RPC], env={"EXPR": wrapped})
-        for line in out.splitlines():
-            if line.startswith("JSON:"):
-                return json.loads(line[5:])
+        if code == 0:
+            for line in out.splitlines():
+                if line.startswith("JSON:"):
+                    return json.loads(line[5:])
         raise RuntimeError(f"comma rpc failed ({code}): {(err or out).strip()[-300:]}")
 
     def workspaces(self):
@@ -69,5 +70,5 @@ class Comma:
 
 
 def _s(value):
-    """An Elixir string literal."""
-    return json.dumps(str(value))
+    """An Elixir string literal (escapes interpolation)."""
+    return json.dumps(str(value)).replace("#{", "\\#{")
