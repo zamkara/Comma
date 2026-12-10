@@ -1,0 +1,133 @@
+# Comma Drive on Synchronicity, fully on this host. Add it after the other files:
+#   docker compose -f compose.yaml -f builder/compose.ghcr.yaml -f builder/compose.drive.yaml up -d
+# The services share the comma container's network, because Comma only accepts
+# a control plane over HTTPS or loopback. The membership zone is private
+# (sync.test) and trusted through a local anchor, so no public DNS is needed.
+# Bytes are stored in the existing MinIO, bucket "synchronicity".
+x-synch-env: &synch-env
+  CP_BASE_DOMAIN: sync.test
+
+services:
+  drive-bucket:
+    image: ghcr.io/zamkara/comma-mc:${COMMA_IMAGE_TAG:-latest}
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - 'chown 10001:10001 /state && mc alias set local http://minio:9000 comma "$$(cat /config/storage-password)" && mc mb --ignore-existing local/synchronicity'
+    user: "0"
+    volumes:
+      - config:/config:ro
+      - drive-state:/state
+    restart: "no"
+
+  synch-cp:
+    image: ghcr.io/afk-surf/synchronicity/control-plane:${SYNCH_CP_TAG:-latest}
+    network_mode: "service:comma"
+    depends_on: [comma]
+    entrypoint: ["/bin/sh", "/drive/cp.sh"]
+    environment:
+      <<: *synch-env
+      CP_ROLE: primary
+      CP_KEY_FILE: /etc/synch-controlplane/csk.key
+      CP_HTTP_LISTEN: 127.0.0.1:8090
+      CP_HEALTHCHECK_PORT: "8090"
+      CP_DNS_LISTEN: 127.0.0.1:5353
+      CP_NS_HOSTS: ns1=127.0.0.1
+      CP_PUBLIC_URL: http://127.0.0.1:8090
+    volumes:
+      - ./builder/drive:/drive:ro
+      - synch-etc:/etc/synch-controlplane
+      - synch-db:/var/lib/synch-controlplane
+    restart: unless-stopped
+
+  drive-setup:
+    image: ghcr.io/afk-surf/synchronicity/control-plane:${SYNCH_CP_TAG:-latest}
+    network_mode: "service:comma"
+    depends_on:
+      synch-cp:
+        condition: service_started
+      drive-bucket:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "/drive/setup.sh"]
+    environment:
+      <<: *synch-env
+      CP_ROLE: primary
+      CP_KEY_FILE: /etc/synch-controlplane/csk.key
+      CP_PUBLIC_URL: http://127.0.0.1:8090
+    volumes:
+      - ./builder/drive:/drive:ro
+      - synch-etc:/etc/synch-controlplane
+      - synch-db:/var/lib/synch-controlplane
+      - drive-state:/state
+    restart: on-failure
+
+  synch-node:
+    image: ghcr.io/afk-surf/synchronicity/tools:${SYNCH_TOOLS_TAG:-latest}
+    network_mode: "service:comma"
+    depends_on:
+      synch-cp:
+        condition: service_started
+      drive-bucket:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "/drive/node.sh"]
+    environment:
+      <<: *synch-env
+    volumes:
+      - ./builder/drive:/drive:ro
+      - synch-etc:/etc/synch-controlplane:ro
+      - synch-node:/var/lib/synch
+      - drive-state:/state
+    restart: unless-stopped
+
+  synch-dp:
+    image: ghcr.io/afk-surf/synchronicity/tools:${SYNCH_TOOLS_TAG:-latest}
+    network_mode: "service:comma"
+    depends_on:
+      synch-cp:
+        condition: service_started
+      drive-bucket:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "/drive/dp.sh"]
+    environment:
+      SYNCH_DP_CONTROL_URL: http://127.0.0.1:8090
+      SYNCH_DP_DOH: http://127.0.0.1:8090/dns-query
+      SYNCH_DP_DNSSEC_ANCHOR: /etc/synch-controlplane/anchor.key
+      SYNCH_DP_REKOR: "off"
+      SYNCH_DP_BASE_DIR: /var/lib/synch/dp
+      SYNCH_DP_METRICS_ADDR: 127.0.0.1:9469
+      SYNCH_DP_CAS_BACKEND: s3
+      SYNCH_DP_S3_ENDPOINT: http://minio:9000
+      SYNCH_DP_S3_BUCKET: synchronicity
+      SYNCH_DP_S3_REGION: us-east-1
+      SYNCH_DP_S3_ACCESS_KEY_ID: comma
+    volumes:
+      - ./builder/drive:/drive:ro
+      - config:/config:ro
+      - synch-etc:/etc/synch-controlplane:ro
+      - synch-dp:/var/lib/synch
+      - drive-state:/state
+    restart: unless-stopped
+
+  drive-bind:
+    image: ghcr.io/zamkara/comma-comma:${COMMA_IMAGE_TAG:-latest}
+    network_mode: "service:comma"
+    depends_on:
+      comma:
+        condition: service_started
+      drive-bucket:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "/drive/bind.sh"]
+    volumes:
+      - ./builder/drive:/drive:ro
+      - config:/config:ro
+      - drive-state:/state
+    restart: unless-stopped
+
+volumes:
+  synch-etc:
+  synch-db:
+  synch-node:
+  synch-dp:
+  drive-state:
