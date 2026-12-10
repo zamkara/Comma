@@ -1,0 +1,26 @@
+# Use the GHCR images instead of local builds:
+#   docker compose -f compose.yaml -f builder/compose.ghcr.yaml pull
+#   docker compose -f compose.yaml -f builder/compose.ghcr.yaml up -d
+# Pin a release with COMMA_IMAGE_TAG (default: latest).
+x-comma: &comma
+  image: ghcr.io/zamkara/comma-comma:${COMMA_IMAGE_TAG:-latest}
+  build: !reset null
+
+services:
+  migrate:
+    <<: *comma
+  comma:
+    <<: *comma
+  minio:
+    image: ghcr.io/zamkara/comma-minio:${COMMA_IMAGE_TAG:-latest}
+    build: !reset null
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9000/minio/health/live"]
+  buckets:
+    image: ghcr.io/zamkara/comma-mc:${COMMA_IMAGE_TAG:-latest}
+    build: !reset null
+  web:
+    image: ghcr.io/zamkara/comma-web:${COMMA_IMAGE_TAG:-latest}
+    build: !reset null
+    environment:
+      COMMA_API_URL: ${COMMA_API_URL:-http://localhost:8081}
