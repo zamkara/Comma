@@ -40,7 +40,13 @@ The script checks the architecture, Docker 23+, and Compose 2.24+.
 It offers to install Docker when it is missing.
 It downloads the deployment files to `/opt/comma` (you can change it),
 asks for the domain, owner email, model provider, and SMTP server,
-and writes `.env`. Then it pulls the images and starts the stack.
+and writes `.env`. Workspaces need an instance model key. Without one,
+the installer stores a placeholder key; users then sign in with a
+ChatGPT or Claude plan in Settings > Model & API.
+Put host-specific overrides (for example `dns:`) in `compose.local.yaml`
+in the install directory. The installer and updates include it.
+After start, the installer checks that the server is healthy and can reach
+the internet and resolve DNS. It offers a DNS fix and explains firewall fixes. Then it pulls the images and starts the stack.
 Run the same command again to update. It keeps `.env` unless you
 choose to reconfigure, and it backs up the old `.env` first.
 

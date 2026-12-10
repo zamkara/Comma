@@ -24,3 +24,8 @@ services:
     build: !reset null
     environment:
       COMMA_API_URL: ${COMMA_API_URL:-http://localhost:8081}
+  mailpit:
+    environment:
+      # Skip reverse DNS on each SMTP connection. A slow resolver otherwise
+      # delays login codes past the client's 8-second timeout.
+      MP_SMTP_DISABLE_RDNS: "true"
