@@ -102,9 +102,10 @@ fi
 [ -w "$DIR" ] || die "$DIR is not writable by $(id -un)."
 cd "$DIR"
 
+info "Downloading deployment files..."
 for f in "${FILES[@]}"; do
   mkdir -p "$(dirname "$f")"
-  curl -fsSL "$REPO_RAW/$f" -o "$f.tmp" || die "Download failed: $REPO_RAW/$f"
+  curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors "$REPO_RAW/$f" -o "$f.tmp" || die "Download failed: $REPO_RAW/$f"
   mv "$f.tmp" "$f"
 done
 info "Downloaded deployment files to $DIR"
@@ -136,7 +137,15 @@ if [ "$configure" = y ]; then
   bold "Access"
   echo "  1) Local only (http://localhost, login codes in the local Mailpit inbox)"
   echo "  2) Public domain behind your HTTPS reverse proxy"
-  ask MODE "Choose" "2"
+  while :; do
+    ask MODE "Choose 1 or 2" "1"
+    MODE=$(printf '%s' "$MODE" | tr -d '[:space:]).' | tr '[:upper:]' '[:lower:]')
+    case "$MODE" in
+      1 | local | lokal) MODE=1; info "Mode: local only"; break ;;
+      2 | public | publik) MODE=2; info "Mode: public domain"; break ;;
+      *) echo "  Type 1 or 2." ;;
+    esac
+  done
 
   if [ "$MODE" = 1 ]; then
     PUBLIC_URL=http://localhost:8080 API_URL=http://localhost:8081 ADMIN_URL=http://localhost:8082
