@@ -363,6 +363,28 @@ if [ "$configure" != y ] && podman inspect comma-controller-1 >/dev/null 2>&1; t
   $COMPOSE restart controller >/dev/null 2>&1 || true
 fi
 
+# ---- Strict cleanup: keep only running containers and the images they use ----
+prune_old() {
+  # Finished one-shot jobs (configure, bucket setup) and any other stopped Comma container.
+  podman ps -aq --filter label=com.docker.compose.project=comma --filter status=exited --filter status=created \
+    | xargs -r podman rm -f >/dev/null
+  podman ps -aq --filter label=comma.station=1 --filter status=exited --filter status=created \
+    | xargs -r podman rm -f >/dev/null
+  used=$(podman ps --no-trunc --format '{{.ImageID}}')
+  repos=$( { $COMPOSE config --images 2>/dev/null; echo localhost/comma-station; echo ghcr.io/afk-surf/synchronicity/tools; echo docker.io/library/debian; } \
+    | sed -E 's/\x1b\[[0-9;]*m//g; s/@.*//; s/:[^:/]+$//; /^[^/]+$/s|^|docker.io/library/|; /^[^./]+\//s|^|docker.io/|' | sort -u)
+  podman images --no-trunc --format '{{.ID}} {{.Repository}}' | while read -r id repo; do
+    case "$repo" in
+      '<none>') ;;  # dangling layers of an older pull
+      *) printf '%s\n' "$repos" | grep -Fxq "$repo" || continue ;;
+    esac
+    printf '%s\n' "$used" | grep -q "${id#sha256:}" && continue
+    podman rmi -f "$id" >/dev/null 2>&1 || true
+  done
+}
+prune_old
+info "Removed stopped Comma containers and unused images"
+
 # ---- Checks ---------------------------------------------------------------
 wait_healthy() {
   local i

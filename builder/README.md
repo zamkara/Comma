@@ -63,9 +63,11 @@ For each active workspace, the controller makes:
 Limits per station (`.env`): `STATION_CPUS` (2), `STATION_MEMORY` (4g, no swap), `STATION_PIDS` (512) are hard (cgroups).
 `STATION_DISK` (20G; set `0` to disable) is a soft quota: a warning file at 90%, a stop above the quota. Raise the value to start the station again.
 
-When a workspace is no longer active (for example, a deleted account), the controller stops its station at once.
+When a workspace is no longer active (for example, a deleted account), the controller removes its station container at once and keeps the home volume.
 After `STATION_PURGE_DAYS` (7), it deletes the station, its home volume, its Drive binding, and its Drive org.
 When the station image or `STATION_CODE_SERVER` changes, the controller recreates the stations and keeps their home volumes and code-server passwords.
+
+Only running containers and the images they use stay on the host. The controller deletes station images that no running station uses. Each install or update deletes stopped Comma containers, unused Comma images, and dangling images.
 
 Public mode: point `sync.<domain>` to `127.0.0.1:8090` in your reverse proxy and set `SYNCH_STATION_URL=https://sync.<domain>`. Bridge-network stations cannot reach `127.0.0.1:8090` directly.
 

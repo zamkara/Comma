@@ -70,6 +70,17 @@ class Podman:
         return self.json("GET", "/containers/json",
                          query={"all": "true", "filters": json.dumps({"label": [label]})})
 
+    def images(self, reference):
+        return self.json("GET", "/images/json",
+                         query={"filters": json.dumps({"reference": [reference]})})
+
+    def remove_image(self, image_id):
+        try:
+            self.request("DELETE", f"/images/{image_id}")
+        except PodmanError as e:
+            if e.status not in (404, 409):  # 409: still in use
+                raise
+
     def create(self, name, spec):
         return self.json("POST", "/containers/create", body=spec, query={"name": name})["Id"]
 

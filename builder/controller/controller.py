@@ -214,6 +214,14 @@ class Controller:
     def ensure_station(self, ws, rec):
         name = rec.setdefault("station", "u-" + short(ws["id"]))
         cname = f"comma-station-{name}"
+        limit_kb = size_kb(LIMITS["disk"])
+        if rec.get("quota_stopped"):
+            # Started again only after the admin raises STATION_DISK above the usage (or disables it with 0).
+            if limit_kb > 0 and limit_kb <= rec.get("quota_used_kb", 0):
+                return
+            rec.pop("quota_stopped")
+            self.save()
+            log(f"Quota raised: starting {cname} again")
         info = self.podman.inspect(cname)
         if info is None:
             token = None
@@ -231,14 +239,6 @@ class Controller:
             self.create_station(ws, rec, None)
             return
         running = info["State"]["Running"]
-        limit_kb = size_kb(LIMITS["disk"])
-        if rec.get("quota_stopped"):
-            # Started again only after the admin raises STATION_DISK above the usage (or disables it with 0).
-            if limit_kb > 0 and limit_kb <= rec.get("quota_used_kb", 0):
-                return
-            rec.pop("quota_stopped")
-            self.save()
-            log(f"Quota raised: starting {cname} again")
         if not running:
             if not rec.get("enrolled") and time.time() - rec.get("token_at", 0) > TOKEN_TTL:
                 log(f"Enrollment token expired while {cname} was stopped: recreating")
@@ -279,7 +279,7 @@ class Controller:
         used = int(out.split()[0])
         warn = "/home/station/DISK_WARNING.txt"
         if used > limit:
-            self.podman.stop(cname)
+            self.podman.remove(cname)  # only running containers are kept; the home volume stays
             rec["quota_stopped"] = True
             rec["quota_used_kb"] = used
             self.save()
@@ -298,7 +298,7 @@ class Controller:
         if not rec.get("inactive_since"):
             rec["inactive_since"] = now
             if name:
-                self.podman.stop(f"comma-station-{name}")
+                self.podman.remove(f"comma-station-{name}")  # the home volume stays until the purge
             self.save()
             log(f"Workspace {ws_id} is not active: station stopped, purge in {PURGE_DAYS:g} days")
         if now - rec["inactive_since"] < PURGE_DAYS * 86400:
@@ -357,9 +357,19 @@ class Controller:
             if self.stop_event.is_set():
                 return
             ws_id = (c.get("Labels") or {}).get("comma.workspace")
-            if ws_id and ws_id not in known and c["State"] == "running":
-                self.podman.stop(c["Names"][0].lstrip("/"))
-                log(f"Stopped {c['Names'][0]}: its Workspace {ws_id} is unknown")
+            if ws_id and ws_id not in known:
+                self.podman.remove(c["Names"][0].lstrip("/"))
+                log(f"Removed {c['Names'][0]}: its Workspace {ws_id} is unknown (home volume kept)")
+        self.prune_images()
+
+    def prune_images(self):
+        """Keeps only station images that a running container uses."""
+        used = {c.get("ImageID") for c in self.podman.containers("comma.station") if c["State"] == "running"}
+        for img in self.podman.images("localhost/comma-station"):
+            if img["Id"] not in used and img["Id"].removeprefix("sha256:") not in used:
+                self.podman.remove_image(img["Id"])
+                if self.image in (img.get("RepoTags") or []):
+                    self.image = None  # rebuilt when a station needs it again
 
 
 def main():
