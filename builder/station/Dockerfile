@@ -16,6 +16,12 @@ RUN set -eu; \
     if id -u 1000 >/dev/null 2>&1; then userdel -r "$(id -un 1000)" 2>/dev/null || deluser --remove-home "$(id -un 1000)"; fi; \
     if command -v useradd >/dev/null; then useradd -m -u 1000 -s /bin/sh station; else adduser -D -u 1000 station; fi; \
     echo 'station ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/station; chmod 440 /etc/sudoers.d/station
+# Optional code-server (browser editor). Coding agents are left out:
+# Comma brings its own, and users can install more themselves.
+ARG WITH_CODE_SERVER=0
+RUN if [ "$WITH_CODE_SERVER" = 1 ]; then \
+      curl -fsSL https://code-server.dev/install.sh | sh -s -- --method standalone --prefix /usr/local; \
+    fi
 COPY entrypoint.sh /usr/local/bin/station-entrypoint
 USER station
 WORKDIR /home/station

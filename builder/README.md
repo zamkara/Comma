@@ -72,6 +72,9 @@ Each user can have an isolated station container. The agent in that user's works
 - `--shared` mounts the `comma-station-shared` volume at `/srv/shared` for files shared between stations.
 - Distros: `debian` (default), `ubuntu`, `fedora`, `alpine`, `arch`. Limits: `--cpus` (default 2), `--memory` (default 4g).
 - When the API URL is on localhost, the station uses the host network so that it can reach Comma.
+- `--code-server <port>` adds code-server, a browser editor, on `127.0.0.1:<port>`. The command prints a random password once. For a public domain, point your reverse proxy to that port.
+- Coding agents are not in the image. Comma brings its own, and users can install more in their station.
+- `--token` is only needed the first time. To recreate a station with other options, run `station.sh rm <name>` (without `--purge`) and `add` again: the volume keeps the enrollment.
 - Other commands: `station.sh list`, `logs <name>`, `shell <name>`, `rm <name> [--purge]`.
 
 The comma service sets `COMMA_STATION_ORIGIN` to `COMMA_API_URL`. Without it, selfhost install commands point to `http://localhost`.
