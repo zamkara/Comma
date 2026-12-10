@@ -1,6 +1,8 @@
 # One isolated Comma station per user. Build with a distro base, for example:
 #   docker build --build-arg BASE=ubuntu:24.04 -t comma-station:ubuntu builder/station
 ARG BASE=debian:12
+ARG SYNCH_TOOLS=ghcr.io/afk-surf/synchronicity/tools:latest
+FROM ${SYNCH_TOOLS} AS synch
 FROM ${BASE}
 RUN set -eu; \
     if command -v apt-get >/dev/null; then \
@@ -22,7 +24,10 @@ ARG WITH_CODE_SERVER=0
 RUN if [ "$WITH_CODE_SERVER" = 1 ]; then \
       curl -fsSL https://code-server.dev/install.sh | sh -s -- --method standalone --prefix /usr/local; \
     fi
+# synch keeps ~/Drive in sync with the Workspace Drive (glibc build; Alpine uses gcompat).
+COPY --from=synch /usr/local/bin/synch /usr/local/bin/synch
 COPY entrypoint.sh /usr/local/bin/station-entrypoint
+COPY drive-sync.sh /usr/local/bin/drive-sync
 USER station
 WORKDIR /home/station
 ENTRYPOINT ["/bin/sh", "/usr/local/bin/station-entrypoint"]

@@ -1,0 +1,116 @@
+# Drive and stations for every Workspace. Add it after the other files:
+#   podman compose -f compose.yaml -f builder/compose.ghcr.yaml -f builder/compose.workspaces.yaml up -d
+#
+# - synch-cp, synch-dp: a local Synchronicity (control plane and hosted replica)
+#   behind Comma's Drive. Bytes are stored in the existing MinIO, bucket
+#   "synchronicity". The membership zone is private (sync.test) and trusted
+#   through a local anchor, so no public DNS is needed.
+# - controller: gives each active Workspace its own Drive org and station, and
+#   retires both when the Workspace goes away. It uses the rootless Podman
+#   socket of the user that runs Comma (enable it: systemctl --user enable --now
+#   podman.socket), so it has that user's rights only.
+#
+# Settings (.env): STATION_CPUS (2), STATION_MEMORY (4g), STATION_PIDS (512),
+# STATION_DISK (20G, soft quota), STATION_PURGE_DAYS (7), STATION_CODE_SERVER (1),
+# STATION_PROXY_DOMAIN, SYNCH_STATION_URL (public mode: https://sync.<domain>).
+x-synch: &synch
+  CP_BASE_DOMAIN: sync.test
+
+services:
+  comma:
+    ports:
+      # Stations reach the control plane here (local mode: host network).
+      - "127.0.0.1:${SYNCH_PORT:-8090}:8090"
+
+  drive-bucket:
+    image: ghcr.io/zamkara/comma-mc:${COMMA_IMAGE_TAG:-latest}
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - 'mc alias set local http://minio:9000 comma "$$(cat /config/storage-password)" && mc mb --ignore-existing local/synchronicity'
+    volumes:
+      - config:/config:ro
+    restart: "no"
+
+  synch-cp:
+    image: ghcr.io/afk-surf/synchronicity/control-plane:${SYNCH_CP_TAG:-latest}
+    network_mode: "service:comma"
+    depends_on: [comma]
+    entrypoint: ["/bin/sh", "/drive/cp.sh"]
+    environment:
+      <<: *synch
+      CP_ROLE: primary
+      CP_KEY_FILE: /etc/synch-controlplane/csk.key
+      CP_HTTP_LISTEN: 0.0.0.0:8090
+      CP_HEALTHCHECK_PORT: "8090"
+      CP_DNS_LISTEN: 127.0.0.1:5353
+      CP_NS_HOSTS: ns1=127.0.0.1
+      CP_PUBLIC_URL: ${SYNCH_STATION_URL:-http://127.0.0.1:8090}
+    volumes:
+      - ./builder/drive:/drive:ro
+      - synch-etc:/etc/synch-controlplane
+      - synch-db:/var/lib/synch-controlplane
+    restart: unless-stopped
+
+  synch-dp:
+    image: ghcr.io/afk-surf/synchronicity/tools:${SYNCH_TOOLS_TAG:-latest}
+    network_mode: "service:comma"
+    depends_on:
+      synch-cp:
+        condition: service_started
+      drive-bucket:
+        condition: service_completed_successfully
+    entrypoint: ["/bin/sh", "/drive/dp.sh"]
+    environment:
+      SYNCH_DP_CONTROL_URL: http://127.0.0.1:8090
+      SYNCH_DP_DOH: http://127.0.0.1:8090/dns-query
+      SYNCH_DP_DNSSEC_ANCHOR: /etc/synch-controlplane/anchor.key
+      SYNCH_DP_REKOR: "off"
+      SYNCH_DP_BASE_DIR: /var/lib/synch/dp
+      SYNCH_DP_METRICS_ADDR: 127.0.0.1:9469
+      SYNCH_DP_CAS_BACKEND: s3
+      SYNCH_DP_S3_ENDPOINT: http://minio:9000
+      SYNCH_DP_S3_BUCKET: synchronicity
+      SYNCH_DP_S3_REGION: us-east-1
+      SYNCH_DP_S3_ACCESS_KEY_ID: comma
+    volumes:
+      - ./builder/drive:/drive:ro
+      - config:/config:ro
+      - synch-etc:/etc/synch-controlplane:ro
+      - synch-dp:/var/lib/synch
+      - controller-state:/state:ro
+    restart: unless-stopped
+
+  controller:
+    image: docker.io/library/python:3.13-alpine
+    network_mode: "service:comma"
+    depends_on: [comma, synch-cp]
+    working_dir: /app
+    command: ["python", "-u", "controller.py"]
+    environment:
+      PODMAN_SOCKET: /run/podman/podman.sock
+      COMMA_API_URL: ${COMMA_API_URL:-http://localhost:8081}
+      COMMA_DRIVE: ${COMMA_DRIVE:-1}
+      COMMA_STATIONS: ${COMMA_STATIONS:-1}
+      STATION_CPUS: ${STATION_CPUS:-2}
+      STATION_MEMORY: ${STATION_MEMORY:-4g}
+      STATION_PIDS: ${STATION_PIDS:-512}
+      STATION_DISK: ${STATION_DISK:-20G}
+      STATION_PURGE_DAYS: ${STATION_PURGE_DAYS:-7}
+      STATION_CODE_SERVER: ${STATION_CODE_SERVER:-1}
+      STATION_PROXY_DOMAIN: ${STATION_PROXY_DOMAIN:-}
+      SYNCH_STATION_URL: ${SYNCH_STATION_URL:-}
+    volumes:
+      - ./builder/controller:/app:ro
+      - ./builder/station:/builder/station:ro
+      - ${PODMAN_SOCKET:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock
+      - controller-state:/state
+    restart: unless-stopped
+
+volumes:
+  synch-etc:
+  synch-db:
+  synch-dp:
+  controller-state:

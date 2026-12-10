@@ -47,36 +47,34 @@ curl -fsSL https://raw.githubusercontent.com/zamkara/Comma/main/builder/install.
 Manual commands (in the install directory):
 
 ```sh
-podman compose -f compose.yaml -f builder/compose.ghcr.yaml -f builder/compose.drive.yaml -f builder/compose.stations.yaml pull
-podman compose -f compose.yaml -f builder/compose.ghcr.yaml -f builder/compose.drive.yaml -f builder/compose.stations.yaml up -d
+podman compose -f compose.yaml -f builder/compose.ghcr.yaml -f builder/compose.workspaces.yaml pull
+podman compose -f compose.yaml -f builder/compose.ghcr.yaml -f builder/compose.workspaces.yaml up -d
 ```
 
-## Drive
+## Drive and stations
 
-`builder/compose.drive.yaml` runs Synchronicity next to Comma, so the Drive page and the agent's `/drive` work.
+`builder/compose.workspaces.yaml` runs a local Synchronicity (`synch-cp`, `synch-dp`) and the `controller` (Python, `builder/controller/`).
+For each active workspace, the controller makes:
 
-- Each workspace gets its own Drive space. `drive-bind` binds new workspaces within a minute.
-- Bytes are stored in the local MinIO, bucket `synchronicity`.
-- The services share the comma container's network, because Comma accepts a control plane only over HTTPS or loopback.
-- The membership zone is private (`sync.test`) and trusted through a local anchor. No public DNS is needed.
-- A new space takes about two minutes before it accepts writes.
-- All spaces share one Synchronicity org and one key. Comma keeps each workspace in its own space; Synchronicity does not separate them.
+- **A Drive:** its own Synchronicity org and key, bound as the workspace Drive. Bytes are stored in the local MinIO, bucket `synchronicity`. The zone is private (`sync.test`), so no public DNS is needed.
+- **A station:** a Debian container where the agent runs commands, enrolled in Comma automatically, with code-server.
+- **`~/Drive` in the station:** synced both ways with the workspace Drive (`builder/station/drive-sync.sh`). Edits and deletions in the station are published. Files from Comma appear within about 15 seconds. A file that Comma deletes is deleted in the station, unless the station changed it.
 
-## Stations
+Limits per station (`.env`): `STATION_CPUS` (2), `STATION_MEMORY` (4g, no swap), `STATION_PIDS` (512) are hard (cgroups).
+`STATION_DISK` (20G) is a soft quota: a warning file at 90%, a stop above the quota. Raise the value to start the station again.
 
-`builder/compose.stations.yaml` gives every workspace its own station: a Debian container where the agent runs commands, with code-server.
+When a workspace is no longer active (for example, a deleted account), the controller stops its station at once.
+After `STATION_PURGE_DAYS` (7), it deletes the station, its home volume, and its Drive org.
+When the station image changes, the controller recreates the stations and keeps their home volumes.
 
-- `station-tokens` mints an enrollment token for each workspace without a station. `station-manager` starts the station through the user's rootless Podman socket, with the rights of that user only.
-- Limits per station, in `.env`: `STATION_CPUS` (2), `STATION_MEMORY` (4g, no swap), `STATION_PIDS` (512), `STATION_DISK` (20G).
-- CPU, memory, and process limits are hard (cgroups). The disk limit is a soft quota: the manager checks every 30 seconds, writes `~/DISK_WARNING.txt` at 90%, and stops the station above the quota. Rootless engines cannot mount fixed-size disks.
-- `/srv/shared` is shared by all stations, with the soft quota `SHARED_DISK` (20G). Above it, a warning file appears there.
-- code-server listens on `127.0.0.1:<port>`, from 8443 upwards. The password is in `~/.config/code-server/config.yaml` in the station, so the agent can read it.
-- Dev servers (`pnpm dev`, `npm run dev`, `bun dev`) open through code-server, behind its password:
-  - Local mode: `http://<port>-<station>.localhost:<code-server port>`, for example `http://3000-u-514acce9f9.localhost:8443`. Browsers resolve `*.localhost` to this machine.
-  - Public mode: `https://<port>-<station>.<domain>` (`STATION_PROXY_DOMAIN`). Point a wildcard DNS record `*.<domain>` to the server, get a wildcard certificate, and send `*-<station>.<domain>` to `127.0.0.1:<code-server port>`.
-  - Path form, without DNS: `<code-server URL>/proxy/<port>/`. Some frameworks need a base path for this form.
-- In local mode, stations share the host network so they can reach Comma on localhost. Two stations cannot use the same dev port at the same time.
-- Coding agents are not in the image. Comma brings its own, and users can install more in their station.
+Public mode: point `sync.<domain>` to `127.0.0.1:8090` in your reverse proxy, so stations reach the Drive control plane.
+
+code-server listens on `127.0.0.1:<port>`, from 8443 upwards. The password is in `~/.config/code-server/config.yaml` in the station.
+Dev servers open through code-server, behind its password:
+
+- Local mode: `http://<port>-<station>.localhost:<code-server port>`.
+- Public mode: `https://<port>-<station>.<domain>` (wildcard DNS and certificate; send `*-<station>.<domain>` to the code-server port).
+- Path form: `<code-server URL>/proxy/<port>/`.
 
 Manual stations (for example a second one, or another distro):
 

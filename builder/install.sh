@@ -16,18 +16,17 @@ FILES=(
   selfhost/configure.py
   selfhost/entrypoint.sh
   .env.example
-  builder/compose.drive.yaml
-  builder/compose.stations.yaml
+  builder/compose.workspaces.yaml
   builder/drive/cp.sh
-  builder/drive/setup.sh
-  builder/drive/node.sh
   builder/drive/dp.sh
-  builder/drive/bind.sh
+  builder/controller/controller.py
+  builder/controller/comma.py
+  builder/controller/podman.py
+  builder/controller/synch.py
   builder/station.sh
   builder/station/Dockerfile
   builder/station/entrypoint.sh
-  builder/stations/tokens.sh
-  builder/stations/manager.sh
+  builder/station/drive-sync.sh
 )
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -168,7 +167,7 @@ for f in "${FILES[@]}"; do
   curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors "$REPO_RAW/$f" -o "$f.tmp" || die "Download failed: $REPO_RAW/$f"
   mv "$f.tmp" "$f"
 done
-chmod +x builder/station.sh builder/drive/*.sh builder/stations/*.sh
+chmod +x builder/station.sh builder/drive/*.sh
 mkdir -p stations
 info "Downloaded deployment files to $DIR"
 
@@ -297,6 +296,8 @@ if [ "$configure" = y ]; then
     set_env STATION_DISK "$S_DISK"; set_env SHARED_DISK "$S_SHARED"
     # Dev servers open at <port>-<station>.<domain> (wildcard DNS needed).
     [ "$MODE" = 1 ] || set_env STATION_PROXY_DOMAIN "$DOMAIN"
+    # Stations reach the Drive control plane through the reverse proxy in public mode.
+    [ "$MODE" = 1 ] || set_env SYNCH_STATION_URL "https://sync.$DOMAIN"
   else
     set_env COMMA_STATIONS 0
   fi
@@ -329,8 +330,9 @@ if ! grep -Eq '^COMMA_LLM_API_KEY=.+' .env; then
   confirm "Continue anyway?" n || exit 1
 fi
 COMPOSE="podman compose -f compose.yaml -f builder/compose.ghcr.yaml"
-grep -q '^COMMA_DRIVE=0' .env || COMPOSE="$COMPOSE -f builder/compose.drive.yaml"
-grep -q '^COMMA_STATIONS=0' .env || COMPOSE="$COMPOSE -f builder/compose.stations.yaml"
+if ! grep -q '^COMMA_DRIVE=0' .env || ! grep -q '^COMMA_STATIONS=0' .env; then
+  COMPOSE="$COMPOSE -f builder/compose.workspaces.yaml"
+fi
 # compose.local.yaml holds host-specific overrides and survives updates.
 if [ -f compose.local.yaml ]; then
   COMPOSE="$COMPOSE -f compose.local.yaml"
@@ -386,6 +388,7 @@ case "$COMMA_PUBLIC_URL" in
     info "  ${COMMA_PUBLIC_URL#https://} -> 127.0.0.1:8080"
     info "  ${COMMA_API_URL#https://} -> 127.0.0.1:8081"
     info "  ${COMMA_ADMIN_URL#https://} -> 127.0.0.1:8082"
+    [ -n "${SYNCH_STATION_URL:-}" ] && info "  ${SYNCH_STATION_URL#https://} -> 127.0.0.1:8090 (Drive for stations)"
     ;;
 esac
 echo

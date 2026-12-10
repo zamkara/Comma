@@ -16,6 +16,19 @@ if [ -f "$data/station.pid" ]; then
   sleep 2
   rm -f "$data/station.pid"
 fi
+# Workspace Drive at ~/Drive, both ways (see drive-sync.sh). The controller
+# registers this node's key in the Workspace's Drive network, then creates
+# ~/.synch/registered.
+if [ -n "${SYNCH_DOMAIN:-}" ] && command -v synch >/dev/null; then
+  sd=$HOME/.synch
+  mkdir -p "$sd" "$HOME/Drive"
+  printf '%s\n' "$SYNCH_ANCHOR" > "$sd/anchor.key"
+  if [ ! -s "$sd/init.out" ]; then
+    synch --data-dir "$sd/node" init --domain "$SYNCH_DOMAIN" > "$sd/init.out.tmp" && mv "$sd/init.out.tmp" "$sd/init.out"
+  fi
+  awk '/^device key:/ {print $3}' "$sd/init.out" > "$sd/nk"
+  /bin/sh /usr/local/bin/drive-sync >> "$sd/drive.log" 2>&1 &
+fi
 # Optional code-server on CODE_SERVER_PORT. The password lives only in
 # ~/.config/code-server/config.yaml, so the user and agents read one source.
 if [ -n "${CODE_SERVER_PORT:-}" ] && command -v code-server >/dev/null; then
@@ -28,7 +41,7 @@ if [ -n "${CODE_SERVER_PORT:-}" ] && command -v code-server >/dev/null; then
   [ -n "${CODE_SERVER_PROXY_DOMAIN:-}" ] && printf 'proxy-domain: "%s"\n' "$CODE_SERVER_PROXY_DOMAIN" >> "$HOME/.config/code-server/config.yaml"
   chmod 600 "$HOME/.config/code-server/config.yaml"; umask 022
   unset CODE_SERVER_PASSWORD
-  dir=$HOME; [ -d /srv/shared ] && dir=/srv/shared
+  dir=$HOME
   code-server --disable-telemetry "$dir" >> "$HOME/code-server.log" 2>&1 &
 fi
 exec "$bin" start
