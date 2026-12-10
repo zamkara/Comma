@@ -79,6 +79,10 @@ jobs:
           source: .
           files: builder/docker-bake.hcl
           targets: ${{ matrix.image }}
+          # GHCR does not serve the provenance attestation manifest back to
+          # `imagetools create`, so the multi-arch merge fails with it.
+          provenance: false
+          sbom: false
           set: |
             *.platform=linux/${{ matrix.arch }}
             *.cache-from=type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
@@ -108,6 +112,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         image: [comma, web, minio, mc]
     steps:
