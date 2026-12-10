@@ -43,6 +43,17 @@ ask_required() {
     echo "  This value is required."
   done
 }
+ask_email() { # ask_email VAR: a valid address, confirmed by the user
+  while :; do
+    ask_required "$1" "Owner email (gets Admin access and signs in with it)"
+    printf -v "$1" '%s' "$(printf '%s' "${!1}" | tr -d '[:space:]')"
+    if [[ ! "${!1}" =~ ^[^@]+@[^@]+\.[^@]+$ ]]; then
+      echo "  Enter a valid email address."
+      continue
+    fi
+    confirm "  Use ${!1}?" y && return
+  done
+}
 confirm() { # confirm "Question" default(y|n)
   local reply hint="[y/N]"
   [ "${2:-n}" = y ] && hint="[Y/n]"
@@ -149,7 +160,7 @@ if [ "$configure" = y ]; then
 
   if [ "$MODE" = 1 ]; then
     PUBLIC_URL=http://localhost:8080 API_URL=http://localhost:8081 ADMIN_URL=http://localhost:8082
-    ask_required OWNER "Owner email (gets Admin access)"
+    ask_email OWNER
   else
     while :; do
       ask_required DOMAIN "Base domain (for example example.com)"
@@ -162,7 +173,7 @@ if [ "$configure" = y ]; then
     info "Web:   $PUBLIC_URL"
     info "API:   $API_URL"
     info "Admin: $ADMIN_URL"
-    ask_required OWNER "Owner email (gets Admin access)"
+    ask_email OWNER
   fi
   set_env COMMA_PUBLIC_URL "${PUBLIC_URL%/}"
   set_env COMMA_API_URL "${API_URL%/}"
@@ -247,7 +258,70 @@ echo
 bold "Pulling images"
 $COMPOSE pull
 bold "Starting Comma"
+if [ "$configure" = y ]; then
+  # A changed .env must regenerate /config/config.json, so rerun configure.
+  $COMPOSE up -d --remove-orphans --force-recreate configure comma
+fi
 $COMPOSE up -d --remove-orphans
+
+# ---- Checks ---------------------------------------------------------------
+wait_healthy() {
+  local i
+  for i in $(seq 1 60); do
+    [ "$($DOCKER inspect -f '{{.State.Health.Status}}' "$($COMPOSE ps -q comma)" 2>/dev/null)" = healthy ] && return 0
+    sleep 5
+  done
+  return 1
+}
+in_comma() { $COMPOSE exec -T comma "$@"; }
+
+echo
+bold "Checking the server"
+if ! wait_healthy; then
+  echo "  The comma service is not healthy after 5 minutes."
+  echo "  Read the logs: cd $DIR && $COMPOSE logs --tail 100 comma"
+else
+  info "Server is healthy"
+  # The agent calls model providers, so the server needs DNS and internet access.
+  dns_ok=n net_ok=n
+  in_comma curl -s -o /dev/null -m 8 https://api.openai.com && dns_ok=y
+  in_comma curl -s -o /dev/null -m 8 https://1.1.1.1 && net_ok=y
+  if [ "$dns_ok" = y ]; then
+    info "Internet access and DNS work"
+  elif [ "$net_ok" = y ]; then
+    echo "  Containers reach the internet, but DNS does not resolve."
+    if [ -f compose.local.yaml ]; then
+      echo "  Add 'dns: [1.1.1.1, 9.9.9.9]' to the comma and migrate services in"
+      echo "  $DIR/compose.local.yaml, then run this installer again."
+    elif confirm "Write compose.local.yaml with public DNS servers (1.1.1.1, 9.9.9.9)?" y; then
+      cat > compose.local.yaml <<'YAML'
+# Host-specific overrides. The installer keeps this file and includes it.
+# The container engine's DNS cannot reach an upstream resolver on this host.
+services:
+  comma:
+    dns: [1.1.1.1, 9.9.9.9]
+  migrate:
+    dns: [1.1.1.1, 9.9.9.9]
+YAML
+      COMPOSE="$COMPOSE -f compose.local.yaml"
+      $COMPOSE up -d comma
+      wait_healthy || true
+      if in_comma curl -s -o /dev/null -m 8 https://api.openai.com; then
+        info "DNS works now"
+      else
+        echo "  DNS still fails. Check the DNS settings of your container engine."
+      fi
+    fi
+  else
+    echo "  Containers cannot reach the internet. A host firewall probably drops"
+    echo "  forwarded traffic. With UFW, add these lines after '# End required lines'"
+    echo "  in /etc/ufw/before.rules, then run 'sudo ufw reload':"
+    echo "    -A ufw-before-forward -i <bridge>+ -j ACCEPT"
+    echo "    -A ufw-before-forward -o <bridge>+ -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+    echo "  Use your engine's bridge prefix: docker uses 'br-' and 'docker0', Kiri uses 'kiri'."
+    echo "  Then run this installer again."
+  fi
+fi
 
 # shellcheck disable=SC1091
 set -a; . ./.env; set +a

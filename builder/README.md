@@ -44,7 +44,9 @@ and writes `.env`. Workspaces need an instance model key. Without one,
 the installer stores a placeholder key; users then sign in with a
 ChatGPT or Claude plan in Settings > Model & API.
 Put host-specific overrides (for example `dns:`) in `compose.local.yaml`
-in the install directory. The installer and updates include it. Then it pulls the images and starts the stack.
+in the install directory. The installer and updates include it.
+After start, the installer checks that the server is healthy and can reach
+the internet and resolve DNS. It offers a DNS fix and explains firewall fixes. Then it pulls the images and starts the stack.
 Run the same command again to update. It keeps `.env` unless you
 choose to reconfigure, and it backs up the old `.env` first.
 
