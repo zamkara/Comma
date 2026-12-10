@@ -142,10 +142,17 @@ if [ "$configure" = y ]; then
     PUBLIC_URL=http://localhost:8080 API_URL=http://localhost:8081 ADMIN_URL=http://localhost:8082
     ask_required OWNER "Owner email (gets Admin access)"
   else
-    ask_required DOMAIN "Base domain (for example example.com)"
-    ask PUBLIC_URL "Web URL" "https://app.$DOMAIN"
-    ask API_URL "API URL" "https://api.$DOMAIN"
-    ask ADMIN_URL "Admin URL" "https://admin.$DOMAIN"
+    while :; do
+      ask_required DOMAIN "Base domain (for example example.com)"
+      DOMAIN=$(printf '%s' "$DOMAIN" | tr '[:upper:]' '[:lower:]' | sed -E 's#^[a-z]+://##; s#/.*$##; s#\.$##')
+      [[ "$DOMAIN" =~ ^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$ ]] && break
+      echo "  Enter a domain name such as example.com."
+    done
+    # Comma always runs on subdomains; the base domain itself is not used.
+    PUBLIC_URL="https://app.$DOMAIN" API_URL="https://api.$DOMAIN" ADMIN_URL="https://admin.$DOMAIN"
+    info "Web:   $PUBLIC_URL"
+    info "API:   $API_URL"
+    info "Admin: $ADMIN_URL"
     ask_required OWNER "Owner email (gets Admin access)"
   fi
   set_env COMMA_PUBLIC_URL "${PUBLIC_URL%/}"
@@ -156,7 +163,9 @@ if [ "$configure" = y ]; then
 
   echo
   bold "Model provider"
-  if confirm "Configure an instance model now? (No: set a private model in Settings after login)" y; then
+  echo "  Users can sign in with their own Codex or Claude subscription inside Comma."
+  echo "  An instance model is an optional pay-per-use API key shared by the instance."
+  if confirm "Configure an instance model API key now?" n; then
     ask LLM_URL "Base URL" "https://api.openai.com/v1"
     ask LLM_PROTOCOL "Protocol" "chat_completions"
     ask LLM_MODEL "Model ID" "gpt-4.1"
