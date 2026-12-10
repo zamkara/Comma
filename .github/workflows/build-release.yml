@@ -51,6 +51,10 @@ jobs:
         with:
           ref: ${{ env.REF }}
 
+      # The public upstream source omits website/, which systems/Dockerfile copies.
+      - name: Stub missing website/package.json
+        run: python3 builder/stub-website.py
+
       - name: Image name
         id: name
         run: |
