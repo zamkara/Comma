@@ -30,19 +30,32 @@ origin_default() {
   echo http://localhost:8081
 }
 
-# to_kb <size>: 20G / 512M / 1T / plain KB -> KB
+# to_kb <size>: 20G / 512M / 1T / 100K / plain KB -> KB
 to_kb() {
-  case "$1" in
-    *[Tt]) echo $(( ${1%?} * 1024 * 1024 * 1024 )) ;; *[Gg]) echo $(( ${1%?} * 1024 * 1024 )) ;;
-    *[Mm]) echo $(( ${1%?} * 1024 )) ;; *) echo "$1" ;;
+  v="$1"
+  case "$v" in *[TtGgMmKk][Bb]) v=${v%?} ;; esac
+  case "$v" in
+    *[Tt]) echo $(( ${v%?} * 1024 * 1024 * 1024 )) ;; *[Gg]) echo $(( ${v%?} * 1024 * 1024 )) ;;
+    *[Mm]) echo $(( ${v%?} * 1024 )) ;; *[Kk]) echo "${v%?}" ;; *) echo "$v" ;;
   esac
 }
 used_kb() { $docker exec "$1" du -sxk "$2" 2>/dev/null | cut -f1; }
 
+check_conf_val() {
+  case "$2" in *"'"* | *"
+"*) die "$1 cannot contain a single quote or newline" ;; esac
+}
+
 save_conf() {
+  check_conf_val distro "$distro"; check_conf_val shared "$shared"
+  check_conf_val cpus "$cpus"; check_conf_val memory "$memory"
+  check_conf_val pids "$pids"; check_conf_val disk "$disk"
+  check_conf_val origin "$origin"; check_conf_val hostnet "$hostnet"
+  check_conf_val csport "$csport"; check_conf_val pdomain "$pdomain"
   mkdir -p "$STATIONS_DIR"
-  umask 077
-  cat > "$STATIONS_DIR/$name.conf" <<EOF
+  (
+    umask 077
+    cat > "$STATIONS_DIR/$name.conf.tmp" <<EOF
 distro='$distro'
 shared='$shared'
 cpus='$cpus'
@@ -54,12 +67,14 @@ hostnet='$hostnet'
 csport='$csport'
 pdomain='$pdomain'
 EOF
+    mv "$STATIONS_DIR/$name.conf.tmp" "$STATIONS_DIR/$name.conf"
+  )
 }
 
 # start: runs the container from the variables above. $token is only needed
 # before the first enrollment; the home disk keeps it afterwards.
 start() {
-  case "$origin" in *localhost*|*127.0.0.1*) hostnet=yes ;; esac
+  case "$origin" in *://localhost|*://localhost:*|*://localhost/*|*://127.0.0.1|*://127.0.0.1:*|*://127.0.0.1/*) hostnet=yes ;; esac
   cs=0; [ -n "$csport" ] && cs=1
   image="comma-station:$distro"; [ "$cs" = 1 ] && image="$image-code"
   $docker build -q --build-arg BASE="$(base_for "$distro")" \
@@ -74,7 +89,7 @@ start() {
   cspass=""
   if [ -n "$csport" ]; then
     printf '%s' "$csport" | grep -Eq '^[0-9]{2,5}$' || die "--code-server needs a port number"
-    cspass=$(head -c 18 /dev/urandom | base64 | tr -d '/+=')
+    cspass=$(head -c 18 /dev/urandom | base64 | tr -d '/+=\n')
     set -- "$@" -e CODE_SERVER_PORT="$csport" -e CODE_SERVER_PASSWORD="$cspass"
     # Local mode: *.localhost resolves to this machine in browsers, no DNS needed.
     pd=$pdomain; [ -n "$pd" ] || { [ -n "$hostnet" ] && pd=localhost; }
@@ -107,10 +122,16 @@ add)
   origin=$(origin_default); hostnet=""; csport=""; pdomain=""
   while [ $# -gt 0 ]; do
     case "$1" in
-      --token) token=$2; shift 2 ;; --distro) distro=$2; shift 2 ;; --shared) shared=yes; shift ;;
-      --cpus) cpus=$2; shift 2 ;; --memory) memory=$2; shift 2 ;; --pids) pids=$2; shift 2 ;;
-      --disk) disk=$2; shift 2 ;; --origin) origin=$2; shift 2 ;; --host-network) hostnet=yes; shift ;;
-      --code-server) csport=$2; shift 2 ;; --proxy-domain) pdomain=$2; shift 2 ;; *) die "unknown option: $1" ;;
+      --token|--distro|--cpus|--memory|--pids|--disk|--origin|--code-server|--proxy-domain)
+        [ $# -ge 2 ] || die "$1 requires a value"
+        case "$1" in
+          --token) token=$2 ;; --distro) distro=$2 ;; --cpus) cpus=$2 ;; --memory) memory=$2 ;;
+          --pids) pids=$2 ;; --disk) disk=$2 ;; --origin) origin=$2 ;; --code-server) csport=$2 ;;
+          --proxy-domain) pdomain=$2 ;;
+        esac
+        shift 2 ;;
+      --shared) shared=yes; shift ;; --host-network) hostnet=yes; shift ;;
+      *) die "unknown option: $1" ;;
     esac
   done
   base_for "$distro" >/dev/null
@@ -129,7 +150,7 @@ add)
   fi
   echo "Started comma-station-$name. Follow enrollment with: $0 logs $name"
   ;;
-up) load_conf "${1:?name}"; start; echo "Started comma-station-$name" ;;
+up) name=${1:?name}; valid_name "$name"; load_conf "$name"; start; echo "Started comma-station-$name" ;;
 up-all)
   for f in "$STATIONS_DIR"/*.conf; do
     [ -f "$f" ] || continue
@@ -151,23 +172,25 @@ quota-check)
         $docker stop "$c" >/dev/null
         echo "Stopped $c: home uses $((used / 1024)) MB, quota $disk. Raise it: station.sh add $name --disk <size>"
       elif [ $((used * 10)) -gt $((limit * 9)) ]; then
-        $docker exec "$c" sh -c "echo 'Disk almost full: $((used / 1024)) MB of $disk. Delete files or ask the admin for more space. The station stops above the quota.' > /home/station/DISK_WARNING.txt"
+        msg="Disk almost full: $((used / 1024)) MB of $disk. Delete files or ask the admin for more space. The station stops above the quota."
+        $docker exec -e MSG="$msg" "$c" sh -c 'printf "%s\n" "$MSG" > /home/station/DISK_WARNING.txt'
       else
         $docker exec "$c" rm -f /home/station/DISK_WARNING.txt
       fi
       if [ -n "$shared" ] && [ "$SHARED_DISK" != 0 ]; then
         sused=$(used_kb "$c" /srv/shared); slimit=$(to_kb "$SHARED_DISK")
         if [ -n "$sused" ] && [ "$sused" -gt "$slimit" ]; then
-          $docker exec "$c" sh -c "echo 'Shared disk is over its quota ($SHARED_DISK). Delete files here.' > /srv/shared/DISK_WARNING.txt"
+          smsg="Shared disk is over its quota ($SHARED_DISK). Delete files here."
+          $docker exec -e MSG="$smsg" "$c" sh -c 'printf "%s\n" "$MSG" > /srv/shared/DISK_WARNING.txt'
         fi
       fi
     ) || true
   done ;;
 list) $docker ps -a --filter label=comma.station=1 --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}' ;;
-logs) $docker logs -f "comma-station-${1:?name}" ;;
-shell) $docker exec -it "comma-station-${1:?name}" bash 2>/dev/null || $docker exec -it "comma-station-$1" sh ;;
+logs) name=${1:?name}; valid_name "$name"; $docker logs -f "comma-station-$name" ;;
+shell) name=${1:?name}; valid_name "$name"; $docker exec -it "comma-station-$name" bash 2>/dev/null || $docker exec -it "comma-station-$name" sh ;;
 rm)
-  name=${1:?name}; $docker rm -f "comma-station-$name" >/dev/null 2>&1 || true
+  name=${1:?name}; valid_name "$name"; $docker rm -f "comma-station-$name" >/dev/null 2>&1 || true
   if [ "${2:-}" = --purge ]; then
     $docker volume rm "comma-station-$name" >/dev/null 2>&1 || true
     rm -f "$STATIONS_DIR/$name.conf"

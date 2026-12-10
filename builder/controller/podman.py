@@ -43,10 +43,12 @@ class Podman:
         if body is not None:
             data = json.dumps(body).encode()
             hdrs["Content-Type"] = "application/json"
-        conn.request(method, url, body=data, headers=hdrs)
-        resp = conn.getresponse()
-        out = resp.read()
-        conn.close()
+        try:
+            conn.request(method, url, body=data, headers=hdrs)
+            resp = conn.getresponse()
+            out = resp.read()
+        finally:
+            conn.close()
         if resp.status >= 400:
             raise PodmanError(resp.status, out.decode(errors="replace"))
         return resp.status, out
@@ -136,5 +138,6 @@ class Podman:
                 msg = json.loads(line)
             except ValueError:
                 continue
-            if msg.get("error"):
-                raise RuntimeError(f"image build failed: {msg['error']}")
+            err = msg.get("error") or (msg.get("errorDetail") or {}).get("message")
+            if err:
+                raise RuntimeError(f"image build failed: {err}")

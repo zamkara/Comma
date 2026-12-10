@@ -87,6 +87,7 @@ services:
     image: docker.io/library/python:3.13-alpine
     network_mode: "service:comma"
     depends_on: [comma, synch-cp]
+    init: true
     working_dir: /app
     command: ["python", "-u", "controller.py"]
     environment:

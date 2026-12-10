@@ -9,6 +9,10 @@
 # choose to reconfigure, then pulls the images and restarts the stack.
 set -euo pipefail
 
+if [ -n "${COMMA_CLEANUP_SELF:-}" ]; then
+  trap 'rm -f "$COMMA_CLEANUP_SELF"' EXIT
+fi
+
 REPO_RAW="${COMMA_REPO_RAW:-https://raw.githubusercontent.com/zamkara/Comma/main}"
 FILES=(
   compose.yaml
@@ -112,8 +116,11 @@ if [ "$(id -u)" -eq 0 ]; then
     info "Created user $SVC_USER"
   fi
   # Rootless containers need subordinate ids for the user namespace.
-  grep -q "^$SVC_USER:" /etc/subuid || usermod --add-subuids 200000-265535 "$SVC_USER"
-  grep -q "^$SVC_USER:" /etc/subgid || usermod --add-subgids 200000-265535 "$SVC_USER"
+  next_subid() {
+    awk -F: 'BEGIN {m=200000} $2+0>0 && $3+0>0 {e=$2+$3; if (e>m) m=e} END {printf "%d-%d\n", m, m+65535}' "$1" 2>/dev/null || echo 200000-265535
+  }
+  grep -Eq "^($SVC_USER|$(id -u "$SVC_USER")):" /etc/subuid 2>/dev/null || usermod --add-subuids "$(next_subid /etc/subuid)" "$SVC_USER"
+  grep -Eq "^($SVC_USER|$(id -u "$SVC_USER")):" /etc/subgid 2>/dev/null || usermod --add-subgids "$(next_subid /etc/subgid)" "$SVC_USER"
   # Lingering keeps the user's services (and so Comma) running without a login.
   loginctl enable-linger "$SVC_USER"
   uid=$(id -u "$SVC_USER")
@@ -121,13 +128,13 @@ if [ "$(id -u)" -eq 0 ]; then
   [ -d "/run/user/$uid" ] || die "The user manager of $SVC_USER did not start (systemd --user is required)."
   self=$(mktemp /tmp/comma-install.XXXXXX)
   curl -fsSL --retry 3 "$REPO_RAW/builder/install.sh" -o "$self"
-  chmod 755 "$self"
+  chmod 755 "$self"; chown "$SVC_USER" "$self"
   info "Continuing as $SVC_USER..."
   cd /
   exec runuser -u "$SVC_USER" -- env -i HOME="$(getent passwd "$SVC_USER" | cut -d: -f6)" USER="$SVC_USER" \
     PATH=/usr/local/bin:/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$uid" \
     DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" COMMA_TTY_INHERITED=1 \
-    COMMA_REPO_RAW="$REPO_RAW" bash "$self"
+    COMMA_REPO_RAW="$REPO_RAW" COMMA_DIR="${COMMA_DIR:-}" COMMA_CLEANUP_SELF="$self" bash "$self"
 fi
 
 # ---- Rootless Podman -------------------------------------------------------
@@ -137,7 +144,7 @@ if ! command -v podman >/dev/null 2>&1 || ! command -v docker-compose >/dev/null
   install_podman sudo
 fi
 [ "$(podman info --format '{{.Host.Security.Rootless}}' 2>/dev/null)" = true ] || die "Podman does not run rootless for $(id -un). Check /etc/subuid and /etc/subgid."
-grep -q "^$(id -un):" /etc/subuid || die "$(id -un) has no subordinate ids in /etc/subuid. Run: sudo usermod --add-subuids 200000-265535 --add-subgids 200000-265535 $(id -un)"
+grep -Eq "^($(id -un)|$(id -u)):" /etc/subuid || die "$(id -un) has no subordinate ids in /etc/subuid. Run: sudo usermod --add-subuids 200000-265535 --add-subgids 200000-265535 $(id -un)"
 podman_version=$(podman version --format '{{.Client.Version}}')
 [ "$(printf '%s\n4.4.0\n' "$podman_version" | sort -V | head -1)" = 4.4.0 ] || die "Podman 4.4 or later is required (found $podman_version)."
 compose_version=$(docker-compose version --short 2>/dev/null | sed 's/^v//')
@@ -167,7 +174,7 @@ for f in "${FILES[@]}"; do
   curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-all-errors "$REPO_RAW/$f" -o "$f.tmp" || die "Download failed: $REPO_RAW/$f"
   mv "$f.tmp" "$f"
 done
-chmod +x builder/station.sh builder/drive/*.sh
+chmod +x builder/station.sh builder/drive/*.sh builder/station/entrypoint.sh builder/station/drive-sync.sh
 mkdir -p stations
 info "Downloaded deployment files to $DIR"
 
@@ -283,21 +290,24 @@ if [ "$configure" = y ]; then
   echo
   bold "Drive and stations"
   echo "  Drive: each workspace gets its own Drive, stored in the local MinIO."
-  if confirm "Enable Drive?" y; then set_env COMMA_DRIVE 1; else set_env COMMA_DRIVE 0; fi
+  if confirm "Enable Drive?" y; then
+    set_env COMMA_DRIVE 1
+    # Stations reach the Drive control plane through the reverse proxy in public mode.
+    [ "$MODE" = 1 ] || set_env SYNCH_STATION_URL "https://sync.$DOMAIN"
+  else
+    set_env COMMA_DRIVE 0
+  fi
   echo "  Stations: each workspace gets its own Linux container (Debian) where the agent"
-  echo "  runs commands, with code-server and a shared /srv/shared folder."
+  echo "  runs commands, with code-server and ~/Drive synced with the workspace Drive."
   if confirm "Create a station for every workspace automatically?" y; then
     set_env COMMA_STATIONS 1
     ask S_CPUS "  CPUs per station" "2"
     ask S_MEM "  Memory per station" "4g"
     ask S_DISK "  Disk quota per station (soft: the station stops above it)" "20G"
-    ask S_SHARED "  Disk quota of /srv/shared" "20G"
     set_env STATION_CPUS "$S_CPUS"; set_env STATION_MEMORY "$S_MEM"
-    set_env STATION_DISK "$S_DISK"; set_env SHARED_DISK "$S_SHARED"
+    set_env STATION_DISK "$S_DISK"
     # Dev servers open at <port>-<station>.<domain> (wildcard DNS needed).
     [ "$MODE" = 1 ] || set_env STATION_PROXY_DOMAIN "$DOMAIN"
-    # Stations reach the Drive control plane through the reverse proxy in public mode.
-    [ "$MODE" = 1 ] || set_env SYNCH_STATION_URL "https://sync.$DOMAIN"
   else
     set_env COMMA_STATIONS 0
   fi
@@ -330,7 +340,7 @@ if ! grep -Eq '^COMMA_LLM_API_KEY=.+' .env; then
   confirm "Continue anyway?" n || exit 1
 fi
 COMPOSE="podman compose -f compose.yaml -f builder/compose.ghcr.yaml"
-if ! grep -q '^COMMA_DRIVE=0' .env || ! grep -q '^COMMA_STATIONS=0' .env; then
+if ! grep -Eq '^COMMA_DRIVE=0([[:space:]]|$)' .env || ! grep -Eq '^COMMA_STATIONS=0([[:space:]]|$)' .env; then
   COMPOSE="$COMPOSE -f builder/compose.workspaces.yaml"
 fi
 # compose.local.yaml holds host-specific overrides and survives updates.
@@ -348,6 +358,10 @@ if [ "$configure" = y ]; then
   $COMPOSE up -d --remove-orphans --force-recreate configure comma
 fi
 $COMPOSE up -d --remove-orphans
+if [ "$configure" != y ] && podman inspect comma-controller-1 >/dev/null 2>&1; then
+  # Reload updated bind-mounted controller scripts after an in-place update.
+  $COMPOSE restart controller >/dev/null 2>&1 || true
+fi
 
 # ---- Checks ---------------------------------------------------------------
 wait_healthy() {
