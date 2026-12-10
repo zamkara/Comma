@@ -1,0 +1,49 @@
+# One station per Workspace, created automatically. Add it after the other files:
+#   docker compose -f compose.yaml -f builder/compose.ghcr.yaml -f builder/compose.stations.yaml up -d
+# station-tokens mints enrollment tokens over RPC; station-manager starts the
+# station containers through the rootless Podman socket of the user that runs
+# Comma (rights of that user only) and restores them after a restart.
+# Enable the socket first: systemctl --user enable --now podman.socket
+# Limits per station (set them in .env): STATION_CPUS (2), STATION_MEMORY (4g),
+# STATION_PIDS (512), STATION_DISK (20G soft quota), SHARED_DISK (20G soft quota on /srv/shared),
+# STATION_CODE_SERVER (1), STATION_PROXY_DOMAIN (empty: localhost in local mode).
+services:
+  station-tokens:
+    image: ghcr.io/zamkara/comma-comma:${COMMA_IMAGE_TAG:-latest}
+    network_mode: "service:comma"
+    depends_on:
+      comma:
+        condition: service_started
+      station-manager:
+        condition: service_started
+    entrypoint: ["/bin/sh", "/stations/tokens.sh"]
+    volumes:
+      - ./builder/stations:/stations:ro
+      - config:/config:ro
+      - station-state:/state
+    restart: unless-stopped
+
+  station-manager:
+    image: quay.io/podman/stable:v5.8
+    entrypoint: ["/bin/sh", "${COMMA_DIR:-/opt/comma}/builder/stations/manager.sh"]
+    environment:
+      CONTAINER_HOST: unix:///run/podman/podman.sock
+      COMMA_DIR: ${COMMA_DIR:-/opt/comma}
+      COMMA_API_URL: ${COMMA_API_URL:-http://localhost:8081}
+      STATION_CPUS: ${STATION_CPUS:-2}
+      STATION_MEMORY: ${STATION_MEMORY:-4g}
+      STATION_PIDS: ${STATION_PIDS:-512}
+      STATION_DISK: ${STATION_DISK:-20G}
+      SHARED_DISK: ${SHARED_DISK:-20G}
+      STATION_SHARED: ${STATION_SHARED:-1}
+      STATION_CODE_SERVER: ${STATION_CODE_SERVER:-1}
+      STATION_PROXY_DOMAIN: ${STATION_PROXY_DOMAIN:-}
+    volumes:
+      - ${PODMAN_SOCKET:-/run/user/1000/podman/podman.sock}:/run/podman/podman.sock
+      - ${COMMA_DIR:-/opt/comma}/builder:${COMMA_DIR:-/opt/comma}/builder:ro
+      - ${COMMA_DIR:-/opt/comma}/stations:${COMMA_DIR:-/opt/comma}/stations
+      - station-state:/state
+    restart: unless-stopped
+
+volumes:
+  station-state:
