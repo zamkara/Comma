@@ -56,3 +56,22 @@ Manual commands:
 docker compose -f compose.yaml -f builder/compose.ghcr.yaml pull
 docker compose -f compose.yaml -f builder/compose.ghcr.yaml up -d
 ```
+
+## Per-user stations
+
+Each user can have an isolated station container. The agent in that user's workspace runs commands and clones repositories in it.
+
+1. In Comma, open Settings > Devices > Add device. Copy the token at the end of the install command.
+2. Run:
+
+   ```sh
+   builder/station.sh add alice --token <token> --distro ubuntu --shared
+   ```
+
+- Each station has its own volume, `comma-station-<name>`, mounted at `/home/station`.
+- `--shared` mounts the `comma-station-shared` volume at `/srv/shared` for files shared between stations.
+- Distros: `ubuntu`, `debian`, `fedora`, `alpine`, `arch`. Limits: `--cpus` (default 2), `--memory` (default 4g).
+- When the API URL is on localhost, the station uses the host network so that it can reach Comma.
+- Other commands: `station.sh list`, `logs <name>`, `shell <name>`, `rm <name> [--purge]`.
+
+The comma service sets `COMMA_STATION_ORIGIN` to `COMMA_API_URL`. Without it, selfhost install commands point to `http://localhost`.

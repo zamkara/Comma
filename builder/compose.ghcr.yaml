@@ -11,6 +11,10 @@ services:
     <<: *comma
   comma:
     <<: *comma
+    environment:
+      # Selfhost leaves the station origin unset, so install commands point
+      # to http://localhost. Stations enroll against the public API URL.
+      COMMA_STATION_ORIGIN: ${COMMA_STATION_ORIGIN:-${COMMA_API_URL:-http://localhost:8081}}
   minio:
     image: ghcr.io/zamkara/comma-minio:${COMMA_IMAGE_TAG:-latest}
     build: !reset null
