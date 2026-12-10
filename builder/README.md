@@ -73,6 +73,11 @@ Each user can have an isolated station container. The agent in that user's works
 - Distros: `debian` (default), `ubuntu`, `fedora`, `alpine`, `arch`. Limits: `--cpus` (default 2), `--memory` (default 4g).
 - When the API URL is on localhost, the station uses the host network so that it can reach Comma.
 - `--code-server <port>` adds code-server, a browser editor, on `127.0.0.1:<port>`. The command prints a random password once. For a public domain, point your reverse proxy to that port.
+- Dev servers (`pnpm dev`, `npm run dev`, `bun dev`) open through code-server, behind its password:
+  - Local mode: `http://<port>-<name>.localhost:<code-server port>`, for example `http://3000-zam.localhost:8443`. Browsers resolve `*.localhost` to this machine, so no DNS is needed.
+  - Public mode: add `--proxy-domain <domain>`. Dev servers open at `https://<port>-<name>.<domain>`. Point a wildcard DNS record `*.<domain>` to the server, get a wildcard certificate, and send `*-<name>.<domain>` to `127.0.0.1:<code-server port>` in your reverse proxy.
+  - Path form, without DNS: `<code-server URL>/proxy/<port>/`. Some frameworks need a base path for this form.
+  - In local mode, stations share the host network. Two stations cannot use the same dev port at the same time.
 - Coding agents are not in the image. Comma brings its own, and users can install more in their station.
 - `--token` is only needed the first time. To recreate a station with other options, run `station.sh rm <name>` (without `--purge`) and `add` again: the volume keeps the enrollment.
 - Other commands: `station.sh list`, `logs <name>`, `shell <name>`, `rm <name> [--purge]`.

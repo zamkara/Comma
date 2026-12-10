@@ -24,6 +24,8 @@ if [ -n "${CODE_SERVER_PORT:-}" ] && command -v code-server >/dev/null; then
   umask 077
   printf 'bind-addr: %s:%s\nauth: password\npassword: %s\ncert: false\n' \
     "${CODE_SERVER_BIND:-0.0.0.0}" "$CODE_SERVER_PORT" "$CODE_SERVER_PASSWORD" > "$HOME/.config/code-server/config.yaml"
+  # Dev servers open at <port>-<station>.<domain>, behind the same password.
+  [ -n "${CODE_SERVER_PROXY_DOMAIN:-}" ] && printf 'proxy-domain: "%s"\n' "$CODE_SERVER_PROXY_DOMAIN" >> "$HOME/.config/code-server/config.yaml"
   chmod 600 "$HOME/.config/code-server/config.yaml"; umask 022
   unset CODE_SERVER_PASSWORD
   dir=$HOME; [ -d /srv/shared ] && dir=/srv/shared
