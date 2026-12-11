@@ -353,6 +353,11 @@ echo
 bold "Pulling images"
 $COMPOSE pull
 bold "Starting Comma"
+# synch-cp, synch-dp and the controller share the comma container's network, so
+# Podman cannot replace comma while they exist. They keep no state in the container.
+for c in comma-synch-cp-1 comma-synch-dp-1 comma-controller-1; do
+  podman rm -f "$c" >/dev/null 2>&1 || true
+done
 if [ "$configure" = y ]; then
   # A changed .env must regenerate /config/config.json, so rerun configure.
   $COMPOSE up -d --remove-orphans --force-recreate configure comma
