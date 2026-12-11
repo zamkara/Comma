@@ -41,6 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/zamkara/Comma/main/builder/install.
 - It enables `podman.socket` and `podman-restart.service` for the user, so the stack starts again after a reboot.
 - It downloads the deployment files to `~/comma` (you can change it), asks for the domain, owner email, model provider, SMTP server, Drive, and station limits, and writes `.env`.
 - Workspaces need an instance model key. Without one, the installer stores a placeholder key; users then sign in with a ChatGPT or Claude plan in Settings > Model & API.
+- On a new install or a reconfigure, the installer moves each Comma port that another program uses to the next free port and writes it to `.env` (`COMMA_HTTP_PORT`, `COMMA_API_PORT`, `COMMA_ADMIN_PORT`, `COMMA_MAILPIT_PORT`, `COMMA_SALIX_PORT`, `SYNCH_PORT`, `STATION_CODE_SERVER_PORT`). A running Comma keeps its ports.
 - Put host-specific overrides in `compose.local.yaml` in the install directory. The installer and updates include it.
 - Run the same command again to update. It keeps `.env` unless you choose to reconfigure, backs up the old `.env` first, and restarts the controller to load updated scripts.
 

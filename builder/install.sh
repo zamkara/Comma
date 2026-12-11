@@ -215,8 +215,41 @@ if [ "$configure" = y ]; then
     esac
   done
 
+  # Host ports: a running Comma keeps its ports. Otherwise, move past ports that
+  # another program (or another Podman container) listens on.
+  had_stack=n
+  podman container exists comma-comma-1 2>/dev/null && [ -f .env ] && had_stack=y
+  taken=""
+  port_free() { # port_free PORT [COUNT]: true when PORT..PORT+COUNT-1 are free
+    local q
+    for ((q = $1; q < $1 + ${2:-1}; q++)); do
+      ss -Hltn "( sport = :$q )" 2>/dev/null | grep -q . && return 1
+      case " $taken " in *" $q "*) return 1 ;; esac
+    done
+    return 0
+  }
+  pick_port() { # pick_port KEY DEFAULT [COUNT]: stores a free port in KEY
+    local p=$2 q
+    if [ "$had_stack" = y ]; then
+      p=$(sed -n "s/^$1=//p" .env | tail -1); p=${p:-$2}
+    else
+      until port_free "$p" "${3:-1}"; do p=$((p + ${3:-1})); done
+      [ "$p" = "$2" ] || info "Port $2 is in use: $1=$p"
+    fi
+    for ((q = p; q < p + ${3:-1}; q++)); do taken="$taken $q"; done
+    set_env "$1" "$p"
+    printf -v "$1" '%s' "$p"
+  }
+  pick_port COMMA_HTTP_PORT 8080
+  pick_port COMMA_API_PORT 8081
+  pick_port COMMA_ADMIN_PORT 8082
+  pick_port COMMA_MAILPIT_PORT 8025
+  pick_port COMMA_SALIX_PORT 4000
+  pick_port SYNCH_PORT 8090
+  pick_port STATION_CODE_SERVER_PORT 8443 50  # one code-server port per station
+
   if [ "$MODE" = 1 ]; then
-    PUBLIC_URL=http://localhost:8080 API_URL=http://localhost:8081 ADMIN_URL=http://localhost:8082
+    PUBLIC_URL=http://localhost:$COMMA_HTTP_PORT API_URL=http://localhost:$COMMA_API_PORT ADMIN_URL=http://localhost:$COMMA_ADMIN_PORT
     ask_email OWNER
   else
     while :; do
@@ -423,13 +456,13 @@ info "Web:    $COMMA_PUBLIC_URL"
 info "Admin:  $COMMA_ADMIN_URL"
 info "API:    $COMMA_API_URL"
 case "$COMMA_PUBLIC_URL" in
-  http://localhost*) info "Inbox:  http://localhost:8025 (login codes)" ;;
+  http://localhost*) info "Inbox:  http://localhost:${COMMA_MAILPIT_PORT:-8025} (login codes)" ;;
   *)
     info "Point your HTTPS reverse proxy at this host:"
-    info "  ${COMMA_PUBLIC_URL#https://} -> 127.0.0.1:8080"
-    info "  ${COMMA_API_URL#https://} -> 127.0.0.1:8081"
-    info "  ${COMMA_ADMIN_URL#https://} -> 127.0.0.1:8082"
-    [ -n "${SYNCH_STATION_URL:-}" ] && info "  ${SYNCH_STATION_URL#https://} -> 127.0.0.1:8090 (Drive for stations)"
+    info "  ${COMMA_PUBLIC_URL#https://} -> 127.0.0.1:${COMMA_HTTP_PORT:-8080}"
+    info "  ${COMMA_API_URL#https://} -> 127.0.0.1:${COMMA_API_PORT:-8081}"
+    info "  ${COMMA_ADMIN_URL#https://} -> 127.0.0.1:${COMMA_ADMIN_PORT:-8082}"
+    [ -n "${SYNCH_STATION_URL:-}" ] && info "  ${SYNCH_STATION_URL#https://} -> 127.0.0.1:${SYNCH_PORT:-8090} (Drive for stations)"
     ;;
 esac
 echo
