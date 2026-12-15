@@ -18,8 +18,6 @@ defmodule SalixIM.Provider.Internal do
   }
 
   alias SalixIM.Ports.{AgentWorkspace, StationHostedTasks, TaskCreate, TaskSchedule}
-  alias SalixIM.Provider.Feishu.MeetingActivationAuthorization
-  alias SalixIM.Triage.DelegationAuthorization
   alias SalixStore.Ids
 
   @delivery_filter_limit SalixIM.ConversationLimits.delivery_filter_limit()
@@ -160,22 +158,6 @@ defmodule SalixIM.Provider.Internal do
   defp hide_collaborations(result, _scope, _api), do: result
 
   # ---- internal dispatch (willow callInternalProviderAPI) ----
-
-  defp call_api(%{agent: %{"role" => "worker"}} = scope, "internal.triage.read_memory", params)
-       when is_map(params),
-       do: SalixIM.Triage.Investigation.read_memory(scope, params)
-
-  defp call_api(%{agent: %{"role" => "worker"}} = scope, "internal.triage.read_context", params)
-       when is_map(params) and map_size(params) == 0,
-       do: SalixIM.Triage.Investigation.read_context(scope)
-
-  defp call_api(%{agent: %{"role" => "worker"}} = scope, "internal.triage.read_source", params)
-       when is_map(params) and map_size(params) == 0,
-       do: SalixIM.Triage.Investigation.read_source(scope)
-
-  defp call_api(%{agent: %{"role" => "worker"}} = scope, "internal.triage.complete", params)
-       when is_map(params),
-       do: SalixIM.Triage.Investigation.complete(scope, params)
 
   defp call_api(%{agent: %{"role" => "router"}} = scope, "internal.task.create", params)
        when is_map(params) do
@@ -322,7 +304,6 @@ defmodule SalixIM.Provider.Internal do
     with :ok <-
            validate_param_keys(params, ~w(conversation_id github), "im_api.internal.task.update"),
          {:ok, id} <- required_string(params, "conversation_id"),
-         :ok <- authorize_task_update(scope),
          {:ok, %{"kind" => "agent_task", "runs_on" => %{"kind" => "sandbox"}}} <-
            visible_conversation(scope, id),
          :ok <- authorize_conversation_update(scope, id),
@@ -358,7 +339,6 @@ defmodule SalixIM.Provider.Internal do
            ),
          {:ok, id} <- required_string(params, "conversation_id"),
          {:ok, command} <- required_string(params, "command"),
-         :ok <- authorize_task_update(scope),
          :ok <- authorize_conversation_update(scope, id),
          at when is_integer(at) <- human_turn_at(context),
          {:ok, request} <-
@@ -407,7 +387,6 @@ defmodule SalixIM.Provider.Internal do
            ),
          conversation_id when conversation_id != "" <- str(params["conversation_id"]),
          {:ok, schedule} <- task_schedule_update(params),
-         :ok <- authorize_task_update(scope),
          {:ok, conversation} <-
            TaskSchedule.update_task_schedule(scope.group_id, conversation_id, schedule) do
       schedule = conversation["schedule"] || %{}
@@ -431,22 +410,40 @@ defmodule SalixIM.Provider.Internal do
     with {:ok, opts} <- task_list_options(params),
          {:ok, page} <- Conversations.list_group_conversations(scope.group_id, opts),
          {:ok, loops} <- task_list_loops(scope.group_id, page["data"]) do
+      viewer = terminal_viewer()
+
       tasks =
         Enum.map(page["data"], &task_list_entry(&1, loops))
-        |> put_terminal_urls(scope.group_id, terminal_viewer())
+        |> put_terminal_urls(scope.group_id, viewer)
 
-      station_tasks = if opts[:cursor], do: [], else: station_task_entries(scope.group_id)
+      {station_tasks, collaborations} =
+        if opts[:cursor] do
+          {[], []}
+        else
+          owned = StationHostedTasks.owned_device_ids(scope, viewer)
+
+          {station_task_entries(scope.group_id, owned),
+           SalixIM.Ports.Collaborations.list_for_router(scope.group_id, viewer)}
+        end
 
       {:ok,
        %{
          "tasks" => tasks,
          "count" => length(tasks),
          "has_more" => page["has_more"],
-         "next_action" => task_list_next_action(page["has_more"], station_tasks != [])
+         "next_action" =>
+           task_list_next_action(page["has_more"], station_tasks != [])
+           |> collaborations_next_action(collaborations != [])
        }
        |> maybe_put("next_cursor", page["next_cursor"])
        |> then(
          &if(station_tasks == [], do: &1, else: Map.put(&1, "station_tasks", station_tasks))
+       )
+       |> then(
+         &if(collaborations == [],
+           do: &1,
+           else: Map.put(&1, "collaborations", collaborations)
+         )
        )}
     else
       {:error, :not_found} -> {:error, "group not found"}
@@ -458,7 +455,6 @@ defmodule SalixIM.Provider.Internal do
        when is_map(params) do
     with :ok <- validate_param_keys(params, ~w(conversation_ids), "im_api.internal.task.dismiss"),
          {:ok, ids} <- task_dismiss_ids(params["conversation_ids"]),
-         :ok <- authorize_task_update(scope),
          {:ok, loops} <- task_list_loops_by_ids(scope.group_id, ids) do
       results = dismiss_tasks(scope, ids, loops)
       dismissed = Enum.count(results, &(&1["status"] == "dismissed"))
@@ -572,7 +568,14 @@ defmodule SalixIM.Provider.Internal do
              "im_api.internal.station_task.list"
            ),
          {:ok, opts} <- station_task_list_options(params) do
-      {rows, more?} = SalixStore.StationTaskIndex.page_group(scope.group_id, opts)
+      owned = StationHostedTasks.owned_device_ids(scope, terminal_viewer())
+
+      {rows, more?} =
+        SalixStore.StationTaskIndex.page_group(
+          scope.group_id,
+          Keyword.put(opts, :owned_device_ids, owned)
+        )
+
       workspaces = stillfail_workspace_names(scope.group_id, rows)
 
       tasks =
@@ -975,25 +978,12 @@ defmodule SalixIM.Provider.Internal do
              "im_api.internal.update_conversation"
            ),
          {:ok, conversation_id} <- required_string(params, "conversation_id"),
-         {:ok, conversation} <- visible_conversation(scope, conversation_id),
+         {:ok, _conversation} <- visible_conversation(scope, conversation_id),
          :ok <- authorize_conversation_update(scope, conversation_id),
          {:ok, update} <-
            params
            |> Map.drop(["conversation_id"])
            |> validate_conversation_update(),
-         {:ok, activation_provenance} <-
-           MeetingActivationAuthorization.provenance_for_tool_context(
-             scope.group_id,
-             SalixIM.Provider.current_tool_context()
-           ),
-         {:ok, destination_provenance} <-
-           MeetingActivationAuthorization.provenance_for_conversation(conversation),
-         {:ok, effective_provenance} <-
-           MeetingActivationAuthorization.merge_provenance([
-             activation_provenance,
-             destination_provenance
-           ]),
-         :ok <- validate_activation_conversation_update(effective_provenance, update),
          {:ok, updated} <-
            SalixIM.ConversationServer.update_group_conversation(
              scope.group_id,
@@ -1147,9 +1137,8 @@ defmodule SalixIM.Provider.Internal do
       not is_boolean(own_work) ->
         {:error, "own_work must be a boolean"}
 
-      own_work and
-          Enum.any?(~w(triage_delegation_ref source_message_id), &Map.has_key?(params, &1)) ->
-        {:error, "own_work cannot be combined with triage_delegation_ref or source_message_id"}
+      own_work and Map.has_key?(params, "source_message_id") ->
+        {:error, "own_work cannot be combined with source_message_id"}
 
       true ->
         :ok
@@ -1164,6 +1153,10 @@ defmodule SalixIM.Provider.Internal do
     title = to_string_safe(params["title"])
     schedule = params["schedule"]
     origin_metadata = task_origin_metadata(scope, tool_context)
+    voice_device_denied? = SalixStore.VoiceDevicePolicy.denied_voice_context?(tool_context)
+    voice_caller_user_id = SalixStore.VoiceDevicePolicy.caller_user_id(tool_context)
+    voice_cua_mode? = SalixStore.VoiceDevicePolicy.voice_cua_mode?(tool_context)
+    voice_cua_device_id = SalixStore.VoiceDevicePolicy.cua_device_id(tool_context)
 
     with :ok <-
            if(Enum.any?(~w(requester_user_id automatic_task_place), &Map.has_key?(params, &1)),
@@ -1179,6 +1172,11 @@ defmodule SalixIM.Provider.Internal do
          {:ok, stated_timezone} <- task_stated_timezone(params["requester_timezone"]),
          :ok <- validate_task_request(scope, params["task_request_id"]),
          :ok <- validate_own_work(params),
+         :ok <-
+           if(Map.get(params, "computer_use", false) in [true, false],
+             do: :ok,
+             else: {:error, "computer_use must be a boolean"}
+           ),
          {:ok, parent_refs} <- task_create_parent_refs(scope, params),
          {:ok, loop} <-
            task_create_loop(
@@ -1190,16 +1188,6 @@ defmodule SalixIM.Provider.Internal do
          {:ok, target_agent_id} <- task_create_worker(scope, params),
          {:ok, labels} <-
            SalixIM.TaskLabels.validate_initial_labels(scope.group_id, params["label_ids"] || []),
-         # A Router names no Worker: the Triage check authorizes the Task agent
-         # this Task resolved to.
-         {:ok, triage} <-
-           DelegationAuthorization.prepare(
-             scope,
-             tool_context,
-             Map.put(params, "agent_id", target_agent_id)
-           ),
-         {:ok, provenance_refs} <-
-           task_create_provenance(scope, tool_context, schedule || loop),
          {:ok, trusted_origin} <- task_create_trusted_origin(scope, tool_context),
          reply_only_parent? =
            Map.has_key?(params, "parent_task_id") and
@@ -1209,9 +1197,10 @@ defmodule SalixIM.Provider.Internal do
          requester_user_id =
            SalixIM.TaskConversationInput.canonical_person(%{"source_refs" => requester_refs}),
          {:ok, pre_sessions} <-
-           prevalidate_task_create_sessions(scope, params, loop, schedule, triage),
+           prevalidate_task_create_sessions(scope, params, loop, schedule),
          {:ok, params} <- maybe_lift_primary_session_model(params, pre_sessions),
          {:ok, params} <- task_create_place(params),
+         :ok <- authorize_voice_task_runs_on(voice_device_denied?, params["runs_on"]),
          {:ok, target_agent_id, public_target} <-
            task_create_target(scope, target_agent_id),
          {:ok,
@@ -1247,6 +1236,7 @@ defmodule SalixIM.Provider.Internal do
              params,
              is_map(loop)
            ),
+         :ok <- authorize_voice_task_runs_on(voice_device_denied?, runs_on),
          {:ok, execution_refs} <-
            SalixIM.TaskExecution.prepare(scope, tool_context, params, target_agent_id),
          {:ok, multi_session} <-
@@ -1263,7 +1253,7 @@ defmodule SalixIM.Provider.Internal do
       ownership_origin = if(reply_only_parent?, do: nil, else: trusted_origin)
 
       request_text =
-        if params["own_work"] != true and is_nil(schedule) and is_nil(loop) and is_nil(triage) do
+        if params["own_work"] != true and is_nil(schedule) and is_nil(loop) do
           task_original_request(scope, tool_context, parent_refs)
         end
 
@@ -1281,7 +1271,6 @@ defmodule SalixIM.Provider.Internal do
         )
         |> put_present("parent_message_id", ownership_origin && ownership_origin["message_id"])
         |> put_present("origin_session_id", session_id)
-        |> Map.merge(provenance_refs)
         |> Map.merge(routing_refs)
         |> put_present("parent_task_id", params["parent_task_id"])
         |> put_present("original_request_text", request_text)
@@ -1324,7 +1313,16 @@ defmodule SalixIM.Provider.Internal do
             ),
           "origin_session_id" => session_id,
           "source_refs" => source_refs,
-          "conversation_metadata" => put_stated_timezone(origin_metadata, stated_timezone),
+          "conversation_metadata" =>
+            origin_metadata
+            |> put_stated_timezone(stated_timezone)
+            |> put_present("voice_device_access_denied", if(voice_device_denied?, do: true))
+            |> put_present("voice_caller_user_id", voice_caller_user_id)
+            |> put_present("voice_cua_mode", if(voice_cua_mode?, do: true))
+            # The Worker's target hint, from the trusted call; never from tool arguments.
+            |> put_present("voice_cua_device_id", voice_cua_device_id)
+            # Selects the CUA model only; device access keeps its own policy.
+            |> put_present("computer_use", if(params["computer_use"] == true, do: true)),
           "labels" => labels
         }
         |> put_present("loop", loop)
@@ -1345,33 +1343,20 @@ defmodule SalixIM.Provider.Internal do
             else: Map.put(map, "initial_attachments", initial_attachments)
         end)
 
-      attrs =
-        if triage do
-          attrs
-          |> Map.delete("origin_session_id")
-          |> Map.put("client_request_id", triage.request_id)
-          # Product-owned investigations already carry stable, read-only sources.
-          # Do not mix the current delivery origin into their idempotent command.
-          |> Map.put(
-            "source_refs",
-            triage.source_refs
-            |> Map.merge(requester_refs)
-            |> Map.merge(task_origin_chat_refs(tool_context))
-          )
-        else
-          attrs
-        end
-
       {:ok,
        %{
          attrs: attrs,
          public_target: public_target,
          target_agent_id: target_agent_id,
-         title: title,
-         triage: triage
+         title: title
        }}
     end
   end
+
+  defp authorize_voice_task_runs_on(true, %{"kind" => "station"}),
+    do: {:error, SalixStore.VoiceDevicePolicy.denied_message()}
+
+  defp authorize_voice_task_runs_on(_denied?, _runs_on), do: :ok
 
   defp task_create_parent_refs(_scope, params) when not is_map_key(params, "parent_task_id"),
     do: {:ok, %{}}
@@ -1439,7 +1424,7 @@ defmodule SalixIM.Provider.Internal do
            "source_actor_type" => "agent"
          } = origin
        ) do
-    is_nil(origin["task_schedule"]) and is_nil(origin["triage_investigation"])
+    is_nil(origin["task_schedule"])
   end
 
   defp task_callback_origin?(_origin), do: false
@@ -1450,22 +1435,6 @@ defmodule SalixIM.Provider.Internal do
     content <>
       "\n\nOriginal user request (verbatim):\n> " <>
       String.replace(text, "\n", "\n> ")
-  end
-
-  defp task_create_conflict(scope, %{triage: %{request_id: request_id}}, _reason, _opts) do
-    existing =
-      case SalixIM.ConversationServer.lookup_task_create_request(scope.group_id, request_id) do
-        {:ok, result} -> result
-        {:error, _reason} -> %{"disposition" => "unavailable"}
-      end
-
-    {:error,
-     Jason.encode!(%{
-       "error" => "triage_delegation_conflict",
-       "message" =>
-         "This handoff already reserved a different immutable Task command. Do not create a replacement; inspect or continue the existing Task when available.",
-       "existing_task" => existing
-     })}
   end
 
   # Two creates with one `dedup_key` raced: the one that lost finds the other's Task.
@@ -1653,26 +1622,6 @@ defmodule SalixIM.Provider.Internal do
         if source == "",
           do: str(get_in(origin_metadata, ["origin", "stated_timezone"])),
           else: source
-    end
-  end
-
-  defp task_create_provenance(scope, tool_context, schedule) do
-    case MeetingActivationAuthorization.provenance_for_tool_context(
-           scope.group_id,
-           tool_context
-         ) do
-      {:ok, refs} when is_map(refs) and is_map(schedule) and map_size(refs) > 0 ->
-        {:error,
-         "im_api.internal.task.create schedule provenance rejected: :meeting_activation_schedule_not_authorized"}
-
-      {:ok, refs} when is_map(refs) ->
-        {:ok, refs}
-
-      {:error, reason} ->
-        {:error, "im_api.internal.task.create source provenance rejected: #{inspect(reason)}"}
-
-      other ->
-        {:error, "im_api.internal.task.create source provenance invalid: #{inspect(other)}"}
     end
   end
 
@@ -2984,7 +2933,6 @@ defmodule SalixIM.Provider.Internal do
              "im_api.internal.task.update"
            ),
          {:ok, id} <- required_string(params, "conversation_id"),
-         :ok <- authorize_task_update(scope),
          {:ok, task} <- visible_conversation(scope, id),
          :ok <- authorize_task_run_switch(scope, id, task),
          {:ok, runs_on} <- requested_switch_runs_on(params, task),
@@ -3150,17 +3098,6 @@ defmodule SalixIM.Provider.Internal do
       "Do not create a replacement Task."
   end
 
-  defp authorize_task_update(scope) do
-    case MeetingActivationAuthorization.provenance_for_tool_context(
-           scope.group_id,
-           SalixIM.Provider.current_tool_context()
-         ) do
-      {:ok, refs} when map_size(refs) == 0 -> :ok
-      {:ok, _refs} -> {:error, :meeting_activation_task_update_not_authorized}
-      {:error, _reason} = error -> error
-    end
-  end
-
   defp keepalive_days(%{"keepalive" => false} = params) when not is_map_key(params, "days"),
     do: {:ok, false}
 
@@ -3308,9 +3245,9 @@ defmodule SalixIM.Provider.Internal do
 
   # The Group's station-hosted Tasks (`SalixStore.StationTaskIndex`), for
   # the first page of internal.task.list.
-  defp station_task_entries(group_id) do
+  defp station_task_entries(group_id, owned_device_ids) do
     group_id
-    |> SalixStore.StationTaskIndex.list_group(100)
+    |> SalixStore.StationTaskIndex.list_group(100, owned_device_ids)
     |> Enum.map(fn row ->
       %{
         "task_id" => StationHostedTasks.ref(row.station_id, row.thread),
@@ -3333,10 +3270,18 @@ defmodule SalixIM.Provider.Internal do
     end)
   end
 
+  defp with_station_viewer(scope) do
+    case terminal_viewer() do
+      viewer when is_binary(viewer) and viewer != "" -> Map.put(scope, :viewer_user_id, viewer)
+      _ -> scope
+    end
+  end
+
   @station_task_page_limit 100
   @station_task_max_pages 8
 
   defp read_station_task(scope, station_id, thread, params) do
+    scope = with_station_viewer(scope)
     tail = int_or(params["tail"], 0)
     after_seq = int_or(params["after_seq"], -1)
     limit = int_or(params["limit"], 0)
@@ -3539,6 +3484,7 @@ defmodule SalixIM.Provider.Internal do
   end
 
   defp say_station_task(scope, conversation_id, params) do
+    scope = with_station_viewer(scope)
     content = station_task_say_text(params["content"])
     key = str(params["request_id"])
 
@@ -3836,7 +3782,7 @@ defmodule SalixIM.Provider.Internal do
     end
   end
 
-  defp prevalidate_task_create_sessions(scope, params, loop, schedule, triage) do
+  defp prevalidate_task_create_sessions(scope, params, loop, schedule) do
     has_sessions? = Map.has_key?(params, "sessions") and not is_nil(params["sessions"])
 
     has_initial_wake? =
@@ -3862,7 +3808,6 @@ defmodule SalixIM.Provider.Internal do
                  raw_sessions,
                  loop,
                  schedule,
-                 triage,
                  params
                ),
              {:ok, pre_normalized} <- prenormalize_sessions(raw_sessions) do
@@ -4002,7 +3947,7 @@ defmodule SalixIM.Provider.Internal do
   defp validate_sessions_list(_),
     do: {:error, {:bad_request, "sessions must be an array of session specifications"}}
 
-  defp reject_excluded_multi_session_task_pre(sessions, loop, schedule, triage, params) do
+  defp reject_excluded_multi_session_task_pre(sessions, loop, schedule, params) do
     multi? = length(sessions) > 1
 
     cond do
@@ -4014,10 +3959,6 @@ defmodule SalixIM.Provider.Internal do
 
       is_map(params["collaboration"]) ->
         {:error, {:bad_request, "multi-session Tasks are not supported for Collaborative Tasks"}}
-
-      not is_nil(triage) ->
-        {:error,
-         {:bad_request, "multi-session Tasks are not supported for Triage Investigations"}}
 
       is_map(schedule) and map_size(schedule) > 0 ->
         {:error, {:bad_request, "multi-session Tasks are not supported for Scheduled Tasks"}}
@@ -5262,8 +5203,7 @@ defmodule SalixIM.Provider.Internal do
   defp set_tasks_archived(scope, params, action, tool_name)
        when action in [:archive, :unarchive] do
     with :ok <- validate_param_keys(params, ~w(conversation_ids), tool_name),
-         {:ok, ids} <- task_archive_ids(params["conversation_ids"]),
-         :ok <- authorize_task_update(scope) do
+         {:ok, ids} <- task_archive_ids(params["conversation_ids"]) do
       results = Enum.map(ids, &set_one_task_archived(scope, &1, action))
 
       {flag_key, count_key} =
@@ -5367,6 +5307,13 @@ defmodule SalixIM.Provider.Internal do
   end
 
   defp task_list_next_action(has_more, false), do: task_list_next_action(has_more)
+
+  defp collaborations_next_action(next_action, false), do: next_action
+
+  defp collaborations_next_action(next_action, true) do
+    next_action <>
+      " collaborations are the person's Tasks together (role host: they started it; member: they were invited or joined), each in its own Group, so they are not among tasks. Only their status, membership, how many people and when are given: their titles and what is said in them belong to their people. Give these facts when asked; never read, quote, write in or guess the contents of one, and tell the person to open it in Comma for more."
+  end
 
   defp task_list_next_action(has_more) do
     base =
@@ -5552,7 +5499,14 @@ defmodule SalixIM.Provider.Internal do
              str(participant["participant_id"]),
              participant
            ) do
-      {:ok, status |> Map.delete("presentation_activity") |> drop_home_display_hints()}
+      {:ok,
+       status
+       |> Map.drop([
+         "presentation_activity",
+         "execution_activity",
+         "active_sources_match_participant"
+       ])
+       |> drop_home_display_hints()}
     end
   end
 
@@ -5677,17 +5631,6 @@ defmodule SalixIM.Provider.Internal do
         end
     end
   end
-
-  defp validate_activation_conversation_update(
-         provenance,
-         %{"source_refs" => _source_refs}
-       )
-       when is_map(provenance) and map_size(provenance) > 0 do
-    {:error, "activation-bound internal operations cannot mutate source_refs"}
-  end
-
-  defp validate_activation_conversation_update(_provenance, _conversation_update),
-    do: :ok
 
   defp normalize_conversation_update(update) do
     string_fields =
@@ -5962,13 +5905,6 @@ defmodule SalixIM.Provider.Internal do
              @send_message_params,
              "im_api.internal.send_message"
            ),
-         {:ok, activation_provenance} <-
-           SalixIM.SendTiming.measure("im_send_authorize", fn ->
-             MeetingActivationAuthorization.provenance_for_tool_context(
-               scope.group_id,
-               SalixIM.Provider.current_tool_context()
-             )
-           end),
          {:ok, delivery_filter} <- validate_delivery_filter(params["delivery_filter"]),
          {:ok, mentions} <- validate_mentions(params["mentions"]) do
       case str(params["conversation_id"]) do
@@ -5983,23 +5919,14 @@ defmodule SalixIM.Provider.Internal do
                  Conversations.get_group_conversation(scope.group_id, conversation_id)
                end) do
             {:ok, conversation} ->
-              with {:ok, destination_provenance} <-
-                     MeetingActivationAuthorization.provenance_for_conversation(conversation),
-                   {:ok, content, reply_target, task_provenance} <-
+              with {:ok, content, reply_target} <-
                      TaskMessageText.expand(scope, conversation, params),
-                   {:ok, effective_provenance} <-
-                     MeetingActivationAuthorization.merge_provenance([
-                       activation_provenance,
-                       destination_provenance,
-                       task_provenance
-                     ]),
                    {:ok, _task_refs} <- validate_task_refs(scope, content) do
                 internal_send(
                   scope,
                   conversation,
                   str(params["request_id"]),
                   content,
-                  effective_provenance,
                   delivery_filter,
                   mentions,
                   reply_target || message_reply_target(scope, conversation, params)
@@ -6030,7 +5957,6 @@ defmodule SalixIM.Provider.Internal do
          conversation,
          request_id,
          content,
-         activation_provenance,
          delivery_filter,
          mentions,
          {reply_field, reply_to_message_id}
@@ -6065,13 +5991,15 @@ defmodule SalixIM.Provider.Internal do
                end)
              end
            end)
-           |> put_activation_provenance_metadata(activation_provenance)
            |> put_requester_timezone()
            |> put_local_account_binding(content)
+           |> put_worker_task_failure()
+           |> put_task_request_source_seq(conversation)
            |> put_delivery_filter(delivery_filter)
            |> put_mentions(mentions)
            |> put_task_request(conversation, reply_to_message_id)
            |> put_home_source_message_ids(scope, conversation)
+           |> put_voice_call_id(scope, conversation)
            |> put_egress_archive_broker(),
          {:ok, append_result} <-
            SalixIM.ConversationServer.append_group_conversation_agent_message(
@@ -6182,15 +6110,6 @@ defmodule SalixIM.Provider.Internal do
 
   defp put_task_status_notice(result, _scope, _conversation), do: result
 
-  defp put_activation_provenance_metadata(
-         attrs,
-         %{"meeting_activation_refs" => refs}
-       )
-       when is_list(refs) and refs != [],
-       do: put_message_metadata(attrs, "meeting_activation_refs", refs)
-
-  defp put_activation_provenance_metadata(attrs, _provenance), do: attrs
-
   # The timezone of the human request this turn serves, from the delivery that
   # woke the Agent. A reused Task then gets the current requester's timezone.
   # A display hint, never authority; Agent parameters cannot set it.
@@ -6203,6 +6122,43 @@ defmodule SalixIM.Provider.Internal do
       _other -> attrs
     end
   end
+
+  # A Worker's report that it stopped without a result
+  # (`SalixAgent.WorkerTaskFailureReport`), set only by server code in the tool
+  # context: `SalixIM.TaskWorkerWatch` and Task Request replies take it for no result.
+  defp put_worker_task_failure(attrs) do
+    if context_value(SalixIM.Provider.current_tool_context(), "worker_task_failure") == true,
+      do: put_message_metadata(attrs, "worker_task_failure", true),
+      else: attrs
+  end
+
+  # Server-sealed highest Conversation message seq this Agent activation answered
+  # (normal replies and `WorkerTaskFailureReport` alike), so `TaskRequestTask`
+  # ignores late outputs from an older activation after a newer delegation landed.
+  defp put_task_request_source_seq(attrs, %{"conversation_id" => cid} = conversation) do
+    if SalixIM.Conversations.task_request_task?(conversation) do
+      ctx = SalixIM.Provider.current_tool_context()
+
+      origins =
+        [SalixStore.ActingPerson.origin(ctx) | List.wrap(context_value(ctx, "trusted_origins"))]
+        |> Enum.filter(&is_map/1)
+
+      max_seq =
+        origins
+        |> Enum.filter(fn o -> (o["conversation_id"] || o[:conversation_id]) == cid end)
+        |> Enum.map(fn o -> o["message_seq"] || o[:message_seq] end)
+        |> Enum.filter(&(is_integer(&1) and &1 > 0))
+        |> Enum.max(fn -> nil end)
+
+      if is_integer(max_seq),
+        do: put_message_metadata(attrs, "task_request_source_seq", max_seq),
+        else: attrs
+    else
+      attrs
+    end
+  end
+
+  defp put_task_request_source_seq(attrs, _conversation), do: attrs
 
   # The computer and runtime a server-written local-account question card asks
   # about (`SalixWeb.LocalAccountChoice`). Only server code puts it in the
@@ -6286,6 +6242,79 @@ defmodule SalixIM.Provider.Internal do
   end
 
   defp put_home_source_message_ids(attrs, _scope, _conversation), do: attrs
+
+  defp put_voice_call_id(attrs, scope, %{"kind" => kind, "conversation_id" => cid})
+       when kind in ["", "user_chat"] do
+    ctx = SalixIM.Provider.current_tool_context()
+
+    with true <- has_voice_origin?(ctx),
+         {:ok, call_id} <- trusted_voice_call_id(ctx),
+         {:ok, group} <- GroupDirectory.get_group(scope.group_id),
+         {:ok, ^cid} <- SalixIM.ConversationIds.group_router(group) do
+      put_message_metadata(attrs, "voice_call_id", call_id)
+    else
+      _ -> attrs
+    end
+  end
+
+  defp put_voice_call_id(attrs, _scope, _conversation), do: attrs
+
+  defp has_voice_origin?(ctx) when is_map(ctx) do
+    voice_origin?(SalixStore.ActingPerson.origin(ctx)) or
+      case context_value(ctx, "trusted_origins") do
+        origins when is_list(origins) -> Enum.any?(origins, &voice_origin?/1)
+        _ -> false
+      end
+  end
+
+  defp has_voice_origin?(_ctx), do: false
+
+  defp voice_origin?(origin) when is_map(origin),
+    do: SalixStore.VoiceDevicePolicy.field(origin, "provider") == "voice"
+
+  defp voice_origin?(_origin), do: false
+
+  defp trusted_voice_call_id(ctx) do
+    with false <- SalixStore.ActingPerson.unnamed?(ctx),
+         {:ok, _user_id} <- SalixStore.VoiceDevicePolicy.authorize_origins(ctx),
+         [_ | _] = origins <- voice_context_origins(ctx),
+         {:ok, [call_id]} <- unique_authenticated_voice_call_ids(origins) do
+      {:ok, call_id}
+    else
+      _ -> :error
+    end
+  end
+
+  defp voice_context_origins(ctx) do
+    [SalixStore.ActingPerson.origin(ctx) | List.wrap(context_value(ctx, "trusted_origins"))]
+    |> Enum.filter(&is_map/1)
+  end
+
+  defp unique_authenticated_voice_call_ids(origins) do
+    Enum.reduce_while(origins, {:ok, []}, fn origin, {:ok, acc} ->
+      case authenticated_voice_origin_call_id(origin) do
+        {:ok, call_id} -> {:cont, {:ok, [call_id | acc]}}
+        :error -> {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, ids} -> {:ok, Enum.uniq(ids)}
+      :error -> :error
+    end
+  end
+
+  defp authenticated_voice_origin_call_id(origin) do
+    with "voice" <- SalixStore.VoiceDevicePolicy.field(origin, "provider"),
+         %{} = pctx <- SalixStore.VoiceDevicePolicy.field(origin, "provider_context"),
+         "websocket" <- SalixStore.VoiceDevicePolicy.field(pctx, "voice_carrier"),
+         "api_key" <- SalixStore.VoiceDevicePolicy.field(pctx, "voice_caller_kind"),
+         call_id when is_binary(call_id) <- SalixStore.VoiceDevicePolicy.field(pctx, "chat_id"),
+         trimmed when trimmed != "" <- String.trim(call_id) do
+      {:ok, trimmed}
+    else
+      _ -> :error
+    end
+  end
 
   defp resolve_all_conversation_source_ids([], _cid), do: []
 

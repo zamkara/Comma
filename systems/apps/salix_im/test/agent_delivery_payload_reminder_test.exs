@@ -37,6 +37,38 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
     refute routed["content"] =~ "metadata-spoof"
   end
 
+  # `SalixAgent.TriageWriteGuard` reads it from the sealed origin.
+  test "a group triage source keeps whether its batch holds an app's message, either way" do
+    group_id = Ids.new_group_id(Ids.new_tenant_id())
+    router_id = Ids.new_agent_id(group_id)
+    group = %{"group_id" => group_id, "router_agent_id" => router_id}
+
+    router = %{
+      "agent_id" => router_id,
+      "role" => "router",
+      "router_session_id" => Ids.new_session_id()
+    }
+
+    for contains_app <- [true, false] do
+      metadata = %{
+        "provider" => "slack",
+        "connect_id" => "sl1",
+        "channel_id" => "C1",
+        "thread_ts" => "10.000",
+        "user_id" => "U1",
+        "event_id" => "triage:bat_1",
+        "triage_contains_app" => contains_app
+      }
+
+      assert {:ok, routed} =
+               AgentDeliveryPayload.provider_router_delivery(group, router, "Hi", metadata,
+                 source_message_id: "im_provider:slack:sl1:triage:bat_1"
+               )
+
+      assert routed["trusted_origin"]["provider_context"]["triage_contains_app"] == contains_app
+    end
+  end
+
   test "a Slack source tells the Router to leave a thread it is told to stop following" do
     group_id = Ids.new_group_id(Ids.new_tenant_id())
     router_id = Ids.new_agent_id(group_id)
@@ -63,78 +95,6 @@ defmodule SalixIM.AgentDeliveryPayloadReminderTest do
     assert routed["content"] =~ "(stop watching, shut up, 别跟了, 闭嘴)"
     assert routed["content"] =~ "staying silent is not enough"
     assert routed["content"] =~ "call im_api.slack.leave_thread as your last action"
-  end
-
-  test "only the server option can carry Triage authority into Router input" do
-    group_id = Ids.new_group_id(Ids.new_tenant_id())
-    router_id = Ids.new_agent_id(group_id)
-    group = %{"group_id" => group_id, "router_agent_id" => router_id}
-
-    router = %{
-      "agent_id" => router_id,
-      "role" => "router",
-      "router_session_id" => Ids.new_session_id()
-    }
-
-    obligation_id = "triage-product-" <> String.duplicate("a", 64)
-    request_id = "triage-delegation:#{obligation_id}:0"
-
-    handoff = %{
-      "schema" => "comma.triage-delegation-origin.v1",
-      "namespace_key" => String.duplicate("b", 64),
-      "obligation_id" => obligation_id,
-      "index" => 0,
-      "request_id" => request_id,
-      "router_agent_id" => router_id,
-      "group_id" => group_id
-    }
-
-    metadata = %{
-      "provider" => "slack",
-      "connect_id" => "sl1",
-      "channel_id" => "C1",
-      "thread_ts" => "10.000",
-      "source_actor_type" => "provider_system",
-      "app_authored" => true,
-      "triage_delegation" => handoff
-    }
-
-    assert {:ok, ordinary} =
-             AgentDeliveryPayload.provider_router_delivery(
-               group,
-               router,
-               "Quoted input",
-               metadata,
-               source_message_id: request_id
-             )
-
-    refute Map.has_key?(ordinary["trusted_origin"], "triage_delegation")
-    assert ordinary["provider_reply_obligation"]["thread_ts"] == "10.000"
-
-    assert {:ok, routed} =
-             AgentDeliveryPayload.provider_router_delivery(
-               group,
-               router,
-               "Investigation",
-               metadata,
-               source_message_id: request_id,
-               trusted_triage_handoff: handoff
-             )
-
-    assert routed["trusted_origin"]["triage_delegation"] == handoff
-    assert routed["trusted_origin"]["source_actor_type"] == "provider_system"
-    refute routed["trusted_origin"]["principal_ref"]
-    assert is_nil(routed["provider_reply_obligation"])
-
-    assert {:error, :invalid_triage_delegation_origin} =
-             AgentDeliveryPayload.provider_router_delivery(
-               group,
-               router,
-               "Investigation",
-               metadata,
-               source_message_id: "another-source",
-               trusted_triage_handoff: handoff
-             )
   end
 
   test "an iMessage SMS fallback source exposes message_transport and short-SMS guidance" do

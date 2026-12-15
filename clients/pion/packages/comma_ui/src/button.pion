@@ -217,7 +217,8 @@ fn is_link(h : Hierarchy) -> Bool {
 /// (Central's placeholder where none); `dot` the success dot before its words (dotLeading); `disabled` while it cannot
 /// be pressed; `adornment` made after its trailing icon (adornmentTrailing). A caller's own class on it
 /// (`h-[…] text-xs [&_.comma-icon-slot]:size-3.5`) as `height`, `words` and `icon_side`; `words_shown` drawn in place
-/// of `label`, which it is still read out as (a shorter word over its `aria-label`). The node.
+/// of `label`, which it is still read out as (a shorter word over its `aria-label`); `held_ground` its ground while
+/// pressed (a caller's `:active` background). The node.
 pub fn button_node(
   parent : view::View,
   label : () -> String,
@@ -233,12 +234,14 @@ pub fn button_node(
   adornment~ : (view::View) -> Unit = fn(_v : view::View) { () },
   compact? : (Double, Double),
   hover_ground? : () -> Int64,
+  held_ground? : () -> Int64,
   height? : Double,
   words? : comma_tokens::TypeRole,
   icon_side? : Double,
   words_shown? : () -> String,
   corner? : Double,
   spins~ : Bool = false,
+  rest_ink? : () -> Int64,
 ) -> view::View {
   let is_disabled = match disabled {
     Some(d) => d
@@ -306,6 +309,11 @@ pub fn button_node(
             }
         }
       }
+      // (a caller's `:active` ground (`held_ground`), coming over the button state's change as it is pressed)
+      let held_by = match held_ground {
+        Some(_) => Some(eased_by(v, fn() { live() && v.pressed() }, comma_tokens::css_button_state_duration, comma_tokens::css_button_state_easing))
+        None => None
+      }
       let now = fn() -> (Int64, Int64, Int64) {
         let c = colors()
         let (rest0, on0) = looks(hierarchy, c)
@@ -313,6 +321,16 @@ pub fn button_node(
         let (rest, on) = match hover_ground {
           Some(hg) => ((alpha(hg(), 0.0), rest0.1, rest0.2), (hg(), on0.1, on0.2))
           None => (rest0, on0)
+        }
+        let on = match (held_ground, held_by) {
+          (Some(g), Some(e)) => (mix(g(), e.shown(v), on.0), on.1, on.2)
+          _ => on
+        }
+        // (a caller's own words colour at rest, its hierarchy's under the hand: a `text-quaternary` className beside
+        // the hierarchy's `hover:text-…`)
+        let rest = match rest_ink {
+          Some(ri) => (rest.0, rest.1, ri())
+          None => rest
         }
         let h = hand_shown()
         let o = off_shown()
@@ -354,7 +372,7 @@ pub fn button_node(
           }
         }
         if icon_only {
-          let _ = v.width(view::Live::Is(Some(size.height())))
+          let _ = v.width(view::Live::Is(Some(height.unwrap_or(size.height()))))
         }
         let has_edge = match hierarchy {
           Hierarchy::TertiaryColor | Hierarchy::TertiaryGray => false
@@ -406,7 +424,7 @@ pub fn button_node(
             let n = icon_node(v, i, glyph, words_ink)
             // (`spins`: the leading icon turning, LoadingIndicator's `animate-spin`, still under reduced motion)
             if spins {
-              let _ = n.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { 2.0 * 3.141592653589793 * n.cycle(1000.0) } }))
+              ui::cycle_spin(n, 1000.0)
             }
           }
           None => ()
@@ -468,6 +486,39 @@ pub fn icon_button_node(
   } else {
     button_node(parent, label, press, hierarchy=hierarchy, size=size, leading=icon, icon_only=true, disabled?=disabled)
   }
+}
+
+///|
+/// CloseButton.tsx's tiers: `lg` 28 across with a 20 X (dialogs, drawers, panels), `md` 24 with a 16 X (toasts,
+/// banners, compact cards, inline bars), `sm` 20 with a 16 X (tabs, search clear, filter chips).
+#derive(Eq)
+pub enum CloseSize {
+  CloseLg
+  CloseMd
+  CloseSm
+}
+
+///|
+/// A close tier's box, its X and its corner (closeButtonSizeClasses: `size-7` / `size-6` / `size-5`, `p-0`, `rounded-sm`
+/// (`rounded-xs` sm); closeButtonIconClasses: `size-5` / `size-4` / `size-4`).
+pub fn CloseSize::metrics(self : CloseSize) -> (Double, Double, Double) {
+  match self {
+    CloseSize::CloseLg => (tw(7.0), tw(5.0), comma_tokens::radius_sm)
+    CloseSize::CloseMd => (tw(6.0), tw(4.0), comma_tokens::radius_sm)
+    CloseSize::CloseSm => (tw(5.0), tw(4.0), comma_tokens::radius_xs)
+  }
+}
+
+///|
+/// Comma's close control (CloseButton.tsx): a tertiary-gray X in one of three tiers (`size`, `lg` by default), held at
+/// `--button-press-scale: 0.94`, read out a button named `label`. Lit under the hand on `sidebar-bg-item`, as the
+/// dialogs' and Settings' own (`--comma-button-hover-bg`, `dialogCloseButtonStyle`) and `icon_button_node`'s are;
+/// `hover_ground` another.
+pub fn close_button_node(parent : view::View, label : () -> String, press : () -> Unit, size~ : CloseSize = CloseSize::CloseLg, hover_ground? : () -> Int64, disabled? : () -> Bool, rest_ink? : () -> Int64) -> view::View {
+  let (side, glyph, corner) = size.metrics()
+  // (`Size::Xs` for its 0.94 press: CloseButton's `[--button-press-scale:0.94]`; `compact` for its `p-0`; `rest_ink`
+  // a caller's `className` text colour at rest, its hierarchy's under the hand)
+  button_node(parent, label, press, hierarchy=Hierarchy::TertiaryGray, size=Size::Xs, leading=comma_icons::outlined_cross_small, icon_only=true, disabled?=disabled, compact=(0.0, 0.0), height=side, icon_side=glyph, corner=corner, hover_ground=hover_ground.unwrap_or(fn() { colors().sidebar_bg_item }), rest_ink?=rest_ink)
 }
 
 ///|

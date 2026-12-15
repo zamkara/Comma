@@ -70,6 +70,10 @@ struct DevicesState {
   mut machines_ws : String
   mut computers : Option[Array[comma_protocol::WorkspaceComputer]]
   mut machines_out : Int
+  mut machines_epoch : Int
+  // Whether each list has answered since entering the workspace.
+  mut computers_live : Bool
+  mut stations_live : Bool
 }
 
 fn new_devices_state() -> DevicesState {
@@ -107,6 +111,9 @@ fn new_devices_state() -> DevicesState {
     machines_ws: "",
     computers: None,
     machines_out: 0,
+    machines_epoch: 0,
+    computers_live: false,
+    stations_live: false,
   }
 }
 
@@ -724,6 +731,18 @@ pub fn Core::task_preview_messages(self : Core, conv : String) -> Array[comma_pr
   []
 }
 
+///|
+/// Whether the Messages of `conv`'s preview are still kept (the latest 16 previews' are): a Ready preview past them reads
+/// none until it is read again.
+pub fn Core::task_preview_kept(self : Core, conv : String) -> Bool {
+  for p in self.live.task_preview_pages {
+    if p.0 == conv {
+      return true
+    }
+  }
+  false
+}
+
 // (a preview's Messages kept, the latest 16 previews' at most)
 fn Core::keep_preview_page(self : Core, conv : String, messages : Array[comma_protocol::SalixMessage]) -> Unit {
   let pages = self.live.task_preview_pages
@@ -1018,6 +1037,7 @@ fn new_task_edits() -> TaskEditsState {
 #derive(Eq)
 pub struct TaskEdit {
   pub status : String
+  pub status_seq : Int
   pub labels_busy : Bool
   pub labels_failed : Bool
   pub run : Option[comma_protocol::TaskRunInfo]
@@ -1034,7 +1054,7 @@ pub struct TaskEdit {
 
 ///|
 /// Nothing known beyond the list.
-pub let task_edit_none : TaskEdit = TaskEdit::{ status: "", labels_busy: false, labels_failed: false, run: None, workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, files: [], files_status: "" }
+pub let task_edit_none : TaskEdit = TaskEdit::{ status: "", status_seq: 0, labels_busy: false, labels_failed: false, run: None, workers: [], switching: false, refusal: "", refusal_words: "", switched: 0, files: [], files_status: "" }
 
 ///|
 /// What `conv`'s details show (`task_edit_none` while nothing is known).
@@ -1131,29 +1151,41 @@ pub fn Core::took_task_run_event(self : Core, v : json::Json) -> Unit {
 
 fn Core::set_task_status(self : Core, conv : String, status : String) -> Unit {
   if comma_protocol::is_station_hosted_task_id(conv) {
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
     return
   }
   if status != "completed" && status != "cancelled" || self.task_edit(conv).status == "pending" {
     return
   }
-  let t = match self.listed_task(conv) { Some(t) => t; None => return }
+  let t = match self.listed_task(conv) {
+    Some(t) => t
+    None => {
+      self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
+      return
+    }
+  }
   let version = match t.updated_at { Some(at) => at.to_int64(); None => 0L }
   if version <= 0L {
-    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed" } })
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
     return
   }
   if self.live_request("POST", comma_protocol::task_status_path(t.group_id, conv), Some(comma_protocol::task_status_body(status, version)), LiveReq::TaskStatusSet(conv, self.chat_instance(conv))) {
     self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "pending" } })
+  } else {
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
   }
 }
 
 fn Core::on_task_status_set(self : Core, gen : Int, conv : String, inst : Int, r : HttpResult, timed_out : Bool) -> Unit {
   self.on_product(gen, r, timed_out, fn(v : json::Json) {
     self.took_task_answer(conv, v)
-    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "" } })
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "", status_seq: e.status_seq + 1 } })
     self.task_command_answered(conv, inst, Some(v), true)
-  }, fn(_e : comma_protocol::ApiError) {
-    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed" } })
+  }, fn(e : comma_protocol::ApiError) {
+    if e.status == Some(409) {
+      self.refresh_tasks()
+    }
+    self.edit_task(conv, fn(e) { TaskEdit::{ ..e, status: "failed", status_seq: e.status_seq + 1 } })
     self.task_command_answered(conv, inst, None, false)
   })
 }
@@ -1350,10 +1382,36 @@ fn at_ms_of(at : Option[Double]) -> Int64 {
 }
 
 ///|
+/// Task `conv`'s Activity and latest unsettled milestone, cached per chat message/history revision.
+pub fn Core::task_activity_and_live(self : Core, conv : String) -> (Array[TaskActivityGroup], String) {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return ([], "") }
+  if c.activity_cache_rev == c.activity_data_rev {
+    match c.activity_cache {
+      Some(cached) => return cached
+      None => ()
+    }
+  }
+  let res = self.read_task_activity(conv)
+  c.activity_cache = Some(res)
+  c.activity_cache_rev = c.activity_data_rev
+  res
+}
+
+///|
 /// Task `conv`'s Activity (taskActivity.ts `readActivity`, without the Loop's runs): its milestones in order, grouped
 /// under what each followed; a group with no milestone left out, but the brief's. Empty while the Task has none.
 pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGroup] {
-  let c = match self.chats.get(conv) { Some(c) => c; None => return [] }
+  self.task_activity_and_live(conv).0
+}
+
+///|
+/// The latest unsettled milestone title for the current round of Task `conv` (taskActivity.ts `liveMilestone`).
+pub fn Core::task_live_milestone(self : Core, conv : String) -> String {
+  self.task_activity_and_live(conv).1
+}
+
+fn Core::read_task_activity(self : Core, conv : String) -> (Array[TaskActivityGroup], String) {
+  let c = match self.chats.get(conv) { Some(c) => c; None => return ([], "") }
   let groups : Array[TaskActivityGroup] = []
   let mut any = false
   // (taskActivity.ts `readActivity`: the last message the transcript shows, and the milestones whose Agent has not
@@ -1363,6 +1421,16 @@ pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGrou
   // (the history read for it before what the transcript holds, then what it holds (conversationChannel.ts
   // `withActivityHistory`))
   for m in with_activity_history(c) {
+    let is_loop_wake = m.actor_type == "system" && (match m.raw.get("agent_input") {
+      Some(ai) => match ai.get("trusted_origin") {
+        Some(to) => to.get_str("provider") == Some("loop")
+        None => false
+      }
+      None => false
+    })
+    if is_loop_wake {
+      awaiting.clear()
+    }
     // (no message of the conversation's: a runtime notice, a Worker's input)
     if m.is_runtime_hidden() {
       continue
@@ -1419,7 +1487,13 @@ pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGrou
     }
   }
   if !any {
-    return []
+    return ([], "")
+  }
+  let live_milestone = if awaiting.length() > 0 {
+    let (gi, ei, _, _) = awaiting[awaiting.length() - 1]
+    groups[gi].entries[ei].0
+  } else {
+    ""
   }
   let kept : Array[TaskActivityGroup] = []
   for g in groups {
@@ -1427,5 +1501,5 @@ pub fn Core::task_activity(self : Core, conv : String) -> Array[TaskActivityGrou
       kept.push(g)
     }
   }
-  kept
+  (kept, live_milestone)
 }

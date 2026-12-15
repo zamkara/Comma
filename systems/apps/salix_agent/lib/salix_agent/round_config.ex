@@ -51,7 +51,10 @@ defmodule SalixAgent.RoundConfig do
              end
            ]),
          {:ok, llm_opts} <- llm_result,
-         llm_opts = SalixAgent.LlmResolver.apply_triage_reasoning_floor(llm_opts, session_context),
+         llm_opts =
+           llm_opts
+           |> SalixAgent.LlmResolver.apply_voice_cua_model(agent_record, session_context)
+           |> SalixAgent.LlmResolver.apply_triage_reasoning_floor(session_context),
          {:ok, session_config} <- session_config_result do
       {:ok, %{llm_opts: llm_opts, session_config: session_config}}
     else
@@ -258,7 +261,7 @@ defmodule SalixAgent.RoundConfig do
 
   # The `group.*` tools and their target list follow the Group's
   # `search_group_ids` and its targets' names, the `cxo.*` tools its
-  # `cxo_global_read`, and `swarm.decide_probation` its `operator` mark (set
+  # `cxo_global_read`, and `swarm.slack_lead_briefing` its `operator` mark (set
   # after the Group exists), which no agent record or catalog revision covers.
   defp group_search_fingerprint(runtime),
     do:
@@ -266,7 +269,7 @@ defmodule SalixAgent.RoundConfig do
          runtime[:tenant_id],
          runtime[:group_id]
        ), SalixAgent.Tools.CxoTaskSearch.enabled?(runtime[:tenant_id], runtime[:group_id]),
-       SalixAgent.Tools.OperatorProbation.offered_in?(runtime[:tenant_id], runtime[:group_id])}
+       SalixAgent.Tools.OperatorLeadBriefing.offered_in?(runtime[:tenant_id], runtime[:group_id])}
 
   @doc false
   def materialize_round_snapshot(agent_id, snapshot, session_context) do
@@ -279,7 +282,11 @@ defmodule SalixAgent.RoundConfig do
 
   defp do_materialize_round_snapshot(agent_id, snapshot, session_context) do
     with {:ok, llm_opts} <- session_llm_opts(snapshot, session_context) do
-      llm_opts = SalixAgent.LlmResolver.apply_triage_reasoning_floor(llm_opts, session_context)
+      llm_opts =
+        llm_opts
+        |> maybe_apply_voice_cua_model(snapshot, session_context)
+        |> SalixAgent.LlmResolver.apply_triage_reasoning_floor(session_context)
+
       # Task-scoped IM grants must be derived from this activation, not the
       # catalog's refresh activation. Dispatch still validates current authority.
       if snapshot.role == "worker" and
@@ -318,6 +325,22 @@ defmodule SalixAgent.RoundConfig do
       })
 
   defp session_llm_opts(snapshot, _session_context), do: {:ok, snapshot.llm_opts}
+
+  defp maybe_apply_voice_cua_model(llm_opts, _snapshot, %{model: model})
+       when is_map(model) and map_size(model) > 0,
+       do: llm_opts
+
+  defp maybe_apply_voice_cua_model(llm_opts, snapshot, session_context) do
+    record =
+      snapshot[:provider_record] ||
+        %{
+          "tenant_id" => snapshot.runtime_config[:tenant_id],
+          "group_id" => snapshot.runtime_config[:group_id],
+          "role" => snapshot.role
+        }
+
+    SalixAgent.LlmResolver.apply_voice_cua_model(llm_opts, record, session_context)
+  end
 
   # The disclosure context seeded from a session is plain data: its identity
   # and platform. The session itself never crosses into the disclosure pipeline.
@@ -588,9 +611,9 @@ defmodule SalixAgent.RoundConfig do
       # The Router of a `"standard"` CFT Swarm may ask another Swarm
       # (`SalixAgent.Tools.CrossSwarmAsk`); its turn is checked again on each call.
       cross_swarm_ask: role == "router" and SalixAgent.Tools.CrossSwarmAsk.standard_swarm?(group),
-      # Only an AI colleague's Group (marked `operator` by CFT) has a
-      # probation for its Router to record (`SalixAgent.Tools.OperatorProbation`).
-      operator_swarm: role == "router" and SalixAgent.Tools.OperatorProbation.offered?(group)
+      # Only an AI colleague's Group (marked `operator` by CFT) is offered
+      # `swarm.slack_lead_briefing` (`SalixAgent.Tools.OperatorLeadBriefing`).
+      operator_swarm: role == "router" and SalixAgent.Tools.OperatorLeadBriefing.offered?(group)
     }
   end
 

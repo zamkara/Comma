@@ -6,8 +6,8 @@ import type {
 
 /**
  * `value` with suggestions on or off. Turning suggestions on enables both local
- * matching and cloud ranking by default so recommendations work out of the box;
- * the person can still toggle cloud ranking off at any time for local-only mode.
+ * matching and cloud ranking together so recommendations work out of the box
+ * under the single Suggestions switch.
  */
 export function withSensor(value: ProactivitySettingsValue, enabled: boolean) {
   const findsFiles = value.fileLocalMatchEnabled || value.fileCloudRankEnabled;
@@ -61,13 +61,6 @@ export function withoutExcludedWindow(
       (listed) => listed !== pattern
     ),
   };
-}
-
-/** Muted apps, the soonest to come back first. */
-export function mutedAppsByReturn(runtime: ProactivityRuntimeSnapshot | undefined) {
-  return (runtime?.mutedApps ?? []).toSorted(
-    (left, right) => left.mutedUntilMs - right.mutedUntilMs
-  );
 }
 
 /** The apps where Apply has been checked to keep the file as an unsent draft. */

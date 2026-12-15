@@ -1624,7 +1624,7 @@ defmodule SalixAgent.AccountPool do
     base =
       config
       |> Map.drop(
-        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_admit)
+        ~w(catalog_tenant catalog_model allow_paid profile_id protocol base_url platform platform_admit platform_override_from)
       )
       |> Map.put("model", model)
       |> put_route_session(identity)
@@ -1669,8 +1669,17 @@ defmodule SalixAgent.AccountPool do
   # record allows pay-per-use (the record decides, not the stored choice).
   # Without the record no platform key serves: the normal rules of the
   # unmarked choice apply, with the choice's own `allow_paid`.
+  # A QCC turn the Router serves as the QCC model in place of the recorded one
+  # (`platform_override_from`) is settled as that record says, while it still
+  # names that model.
   defp catalog_attempts(tenant, base, model, %{"platform" => true} = config) do
-    case SalixAgent.PlatformRouter.serving(tenant, model) do
+    serving_model =
+      if model == SalixAgent.VoiceCuaModel.model_id() and
+           is_binary(config["platform_override_from"]),
+         do: config["platform_override_from"],
+         else: model
+
+    case SalixAgent.PlatformRouter.serving(tenant, serving_model) do
       nil ->
         catalog_attempts(tenant, base, model, Map.delete(config, "platform"))
 
@@ -2611,6 +2620,32 @@ defmodule SalixAgent.AccountPool do
     end
   end
 
+  @doc "Whether `tenant` currently has a dispatchable subscription (or API key when `allow_paid`) for `model`."
+  @spec dispatchable_catalog?(String.t(), String.t(), boolean()) :: boolean()
+  def dispatchable_catalog?(tenant, model, allow_paid \\ false)
+      when is_binary(tenant) and is_binary(model) and is_boolean(allow_paid) do
+    subscription_dispatchable?(tenant, model) or
+      (allow_paid and key_dispatchable?(tenant, model))
+  end
+
+  defp subscription_dispatchable?(tenant, model) do
+    Enum.any?(@pool_sources, fn source ->
+      with {:ok, route} <- plan_route(model, source),
+           {:ok, [_ | _]} <- Store.candidates(tenant, source, route["model"], nil, [], model) do
+        true
+      else
+        _ -> false
+      end
+    end)
+  end
+
+  defp key_dispatchable?(tenant, model) do
+    case Store.usable_api_keys(tenant) do
+      {:ok, keys} -> Enum.any?(keys, &match?({:ok, _, _}, key_route(&1, model)))
+      _ -> false
+    end
+  end
+
   # The Profile a failed attempt would have spent, for the member's own fix:
   # its catalog source and, for a key, the Profile they named. Never a credential.
   defp funding(source, nil), do: %{"source" => source}
@@ -3391,7 +3426,7 @@ defmodule SalixAgent.AccountPool do
 
           credential = %{"provider" => provider, "credentials" => credentials}
 
-          received = SystemsRuntime.Atomics.new(3, [])
+          received = SystemsRuntime.Atomics.new(4, [])
 
           transport = fn url, opts ->
             path = URI.parse(url).path
@@ -3405,7 +3440,8 @@ defmodule SalixAgent.AccountPool do
                 on_received.()
               end,
               fn -> SystemsRuntime.Atomics.put(received, 2, 1) end,
-              fn -> SystemsRuntime.Atomics.put(received, 3, 1) end
+              fn -> SystemsRuntime.Atomics.put(received, 3, 1) end,
+              fn -> SystemsRuntime.Atomics.put(received, 4, 1) end
             )
           end
 
@@ -3432,11 +3468,19 @@ defmodule SalixAgent.AccountPool do
               # A worker that refused before running says nothing of the account,
               # nor does a failure of this node's worker (`worker_down`,
               # `worker_unavailable`, `worker_busy`), even after a partial stream.
+              # A stream that the upstream interrupted after it began is
+              # not an account limit. With no other ready account, a cooldown
+              # would only block the retry of the same request.
               rejected = SystemsRuntime.Atomics.get(received, 2) == 1
               local = SystemsRuntime.Atomics.get(received, 3) == 1
 
-              unless rejected or local or recover_auth? or status in [400, 403, 404],
-                do: cool_down(tenant, record)
+              sole_interrupted =
+                rest == [] and SystemsRuntime.Atomics.get(received, 4) == 1 and
+                  attempts.refill.(attempts.tried) == []
+
+              unless rejected or local or sole_interrupted or recover_auth? or
+                       status in [400, 403, 404],
+                     do: cool_down(tenant, record)
 
               # A 403 for every model means the account itself is refused;
               # each one is logged against the account so that shows.

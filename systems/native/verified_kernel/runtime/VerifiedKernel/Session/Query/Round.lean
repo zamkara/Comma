@@ -72,9 +72,6 @@ def messageOriginList (message : Term) : List Term :=
   | .list (x :: xs) => (x :: xs).filter Term.isMap
   | _ => (wrap (valueOf message "trusted_origin")).filter Term.isMap
 
-/-- `ToolCallProvenance.triage_origin?/1`. -/
-def triageOrigin (origin : Term) : Bool := origin.has (b "triage_delegation")
-
 /-- `ToolCallProvenance.message_origins/2`. -/
 def messageOrigins (message : Term) (sources : List Term) : List Term :=
   let member := fun (value : Term) => sources.any (· == value)
@@ -89,7 +86,7 @@ def messageOrigins (message : Term) (sources : List Term) : List Term :=
         (messageOriginList message).filter (fun origin =>
           let sourceId := textKey origin "source_message_id"
           if presentId sourceId then inherited.any (· == sourceId) && member sourceId
-          else !triageOrigin origin)
+          else true)
       else []
     else []
   | _ => []
@@ -477,11 +474,15 @@ def miniskillInputs (state : Term) : KernelM Term := do
   let saved := valueOf state "miniskills"
   let through := (saved.get (b "through")).default (i 0)
   let ack := (valueOf state "last_ack_message_id").default (i 0)
+  let clearFloor := (valueOf state "clear_floor").default (i 0)
+  let clearFloorInt := if clearFloor.isInteger then integerValue clearFloor else 0
   let messages := wrap (valueOf state "messages")
   let mut recent : List Term := []
   let mut inputs : List Term := []
   for message in messages do
     let id := valueOf message "id"
+    if clearFloorInt > 0 && (!id.isInteger || integerValue id ≤ clearFloorInt) then
+      continue
     let role := valueOf message "role"
     let origin := valueOf message "trusted_origin"
     if id.isInteger && (← greater id through) && (← greater id ack) &&

@@ -805,7 +805,7 @@ export function TaskWorkspace({
                 className={cx(
                   selectionBarButtonClasses,
                   "px-md disabled:cursor-default disabled:opacity-50",
-                  "aria-disabled:cursor-default aria-disabled:opacity-50 aria-disabled:hover:bg-button-secondary-bg aria-disabled:active:scale-100"
+                  "aria-disabled:cursor-default aria-disabled:opacity-50 aria-disabled:hover:bg-button-secondary-bg"
                 )}
                 data-testid="tasks-archive-selected"
                 disabled={archivingChecked}
@@ -1028,6 +1028,7 @@ const TaskWorkspaceBoardRow = memo(function TaskWorkspaceBoardRow({
     <TaskCardReorderItem id={task.id}>
       <TaskArchiveMenu
         action={task.archiveAction}
+        closeAction={task.closeAction}
         openExternalAction={task.openExternalAction}
         overlay="task-card"
       >
@@ -1071,6 +1072,7 @@ const TaskWorkspaceListRow = memo(function TaskWorkspaceListRow({
   return (
     <TaskArchiveMenu
       action={task.archiveAction}
+      closeAction={task.closeAction}
       openExternalAction={task.openExternalAction}
       overlay="sidebar-item"
     >

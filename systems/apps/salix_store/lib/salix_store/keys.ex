@@ -507,6 +507,17 @@ defmodule SalixStore.Keys do
 
   def ctl_im_wecom_connects_prefix, do: "ctl/im_wecom_connects/"
 
+  # The index of polled IM connects (Telegram non-webhook and WeChat), whose
+  # inbound updates `SalixIM.ProviderRuntime` polls.
+  def ctl_im_polled_connect(connect_id),
+    do: ctl_im_polled_connects_prefix() <> "#{Crypto.hex(connect_id)}.json"
+
+  def ctl_im_polled_connects_prefix, do: "ctl/im_polled_connects/"
+
+  # O(1) lookup index from Slack OAuth state to its IM connect record.
+  def ctl_im_slack_oauth_state(state),
+    do: "ctl/im_slack_oauth_states/#{Crypto.hex(state)}.json"
+
   def ctl_im_slack_thread_binding(group_id, connect_id, channel_id, thread_ts) do
     identity = Enum.join([connect_id, channel_id, thread_ts], ":")
     "ctl/im_slack_thread_bindings/#{group_id}/#{Crypto.hex(identity)}.json"
@@ -547,70 +558,6 @@ defmodule SalixStore.Keys do
 
     "ctl/im_slack_thread_route_owners/#{Crypto.hex(group_id)}/#{Crypto.hex(identity)}.json"
   end
-
-  # Source-compatibility shims for callers that still import the historical
-  # S3 key module. These return logical PostgreSQL addresses; CasRecord and
-  # Lease dispatch the closed Triage family through TriageRecordStore.
-  defdelegate ctl_im_triage_projection_marker(namespace, receipt_ref),
-    to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_source_alias(namespace, source_message_ref),
-    to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_buckets_prefix(namespace), to: SalixStore.TriageKeys
-  defdelegate ctl_im_triage_bucket(namespace, bucket_identity), to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_bucket_seal(namespace, bucket_identity, generation),
-    to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_bucket_seals_prefix(namespace), to: SalixStore.TriageKeys
-  defdelegate ctl_im_triage_ledger_run(namespace, run_id), to: SalixStore.TriageKeys
-  defdelegate ctl_im_triage_ledger_runs_prefix(namespace), to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_run_correlation(
-                namespace,
-                selector_kind,
-                selector_sha256,
-                run_id
-              ),
-              to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_run_correlations_prefix(
-                namespace,
-                selector_kind,
-                selector_sha256
-              ),
-              to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_run_time_index_entry(namespace, created_at, run_id),
-    to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_run_time_index_prefix(namespace), to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_activity_index_entry(
-                namespace,
-                identity_scope_sha256,
-                created_at,
-                run_id
-              ),
-              to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_activity_index_prefix(namespace, identity_scope_sha256),
-    to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_replay(namespace, run_id), to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_lifecycle_event(namespace, run_id, event_id),
-    to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_lifecycle_events_prefix(namespace, run_id),
-    to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_late_result(namespace, run_id, observation_id),
-    to: SalixStore.TriageKeys
-
-  defdelegate ctl_im_triage_late_results_prefix(namespace), to: SalixStore.TriageKeys
-  defdelegate ctl_im_triage_receipt_recovery_lease(namespace), to: SalixStore.TriageKeys
 
   def ctl_im_slack_router_status_windows_prefix,
     do: "ctl/im_slack_router_status_windows/"

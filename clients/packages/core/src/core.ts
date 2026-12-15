@@ -26,6 +26,7 @@ import { Condensed } from "./condensed.ts";
 import { DeviceSetup } from "./device-setup/controller.ts";
 import { Devices } from "./devices.ts";
 import { AgentRequests } from "./agentRequests.ts";
+import { registerPersonalIm } from "./personalIm.ts";
 import { LocationSharing } from "./location-sharing.ts";
 import { Labels } from "./labels.ts";
 import { LinkPreviews } from "./link-previews.ts";
@@ -366,6 +367,7 @@ export class Core {
     this.tailnet = new Tailnet(ctx, this.workspaces);
     this.labels = new Labels(ctx);
     this.agentRequests = new AgentRequests(ctx);
+    registerPersonalIm(ctx);
     this.locationSharing = new LocationSharing(ctx, this.workspaces);
     this.agentRequests.locationAllowed = (groupId) =>
       this.locationSharing.isEnabledForGroup(groupId);
@@ -523,9 +525,12 @@ export class Core {
       this.chat.onLocaleChange(() => this.meeting?.tasks.refreshPending());
       this.personalMeetings.onActiveChanged(() => this.meeting?.personalBotChanged());
     } else registerNoMeetingRecorder(ctx);
-    if (host.voiceCall)
-      this.voiceCall = new VoiceCall(ctx, host.voiceCall, this.workspaces);
-    else registerNoVoiceCall(ctx);
+    if (host.voiceCall) {
+      this.voiceCall = new VoiceCall(ctx, host.voiceCall, this.workspaces, (ws) =>
+        this.chat.clientDeviceId(ws)
+      );
+      this.chat.activeVoiceCallId = () => this.voiceCall?.callId ?? null;
+    } else registerNoVoiceCall(ctx);
     this.webSession?.start();
     this.electronSession?.start();
   }

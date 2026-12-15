@@ -14,6 +14,7 @@ import "comma_i18n"
 import "comma_icons"
 import "comma_tokens"
 import "comma_ui"
+import "comma_workspace"
 import "headless"
 import "signals"
 import "ui"
@@ -87,7 +88,7 @@ fn workspace_takes_calls(m : comma_app_state::AppModel) -> Bool {
   }
   for w in m.ui.workspaces.get() {
     if w.id == ws_id {
-      return w.kind != "team"
+      return comma_workspace::workspace_grants(w.kind).voice
     }
   }
   !m.settings_feed.get().team
@@ -348,7 +349,7 @@ fn call_work_row(
       .shrink(view::Live::Is(0.0))
       let iv = comma_ui::icon_node(ib, ic(icon_name), comma_tokens::space_xl, icon_ink)
       if running {
-        let _ = iv.turn(view::Live::By(fn() { if ui::reduced_motion() { 0.0 } else { iv.cycle(1200.0) * 360.0 } }))
+        ui::cycle_spin(iv, 1200.0)
       }
     })
     let _ = row.box(fn(tb : view::View) -> Unit {
@@ -905,7 +906,7 @@ pub fn desktop_call_surface(f : Frame) -> Unit {
 test "desktop voice call sidebar entry and floating card lifecycle" {
   let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=820.0)
   let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
     comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
   ], "ws-personal")))
   let fx : Array[comma_app_state::Effect] = []
@@ -929,7 +930,7 @@ test "desktop voice call sidebar entry and floating card lifecycle" {
 
   // Team workspace when idle -> sidebar call button hidden.
   let ws_list = [
-    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+    comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
     comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
   ]
   let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded(ws_list, "ws-team")))
@@ -994,6 +995,17 @@ test "desktop voice call sidebar entry and floating card lifecycle" {
     }
   }
   debug_assert(saw_open_task && !saw_hangup, "clicking delegation opens task without hanging up")
+
+  // A text-only call (Quick Control Computer's) is isolated from the main-window phone UI:
+  // sidebar button stays in idle start state, floating call card is hidden.
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedTextOnly(true))))
+  t.run_shown(250.0)
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_start")) is Some(_), "text-only call keeps sidebar in start state")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_show")) is None, "text-only call does not light up sidebar")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_end")) is None, "text-only call hides floating call card")
+  debug_assert(t.query(view::Role::Button, label=msg("voice_call_mute")) is None, "text-only call hides mute control")
+  let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(comma_app_state::DesktopCallAct::FedTextOnly(false))))
+  t.run_shown(250.0)
 
   // Mute and Hang up emit expected commands.
   fx.clear()

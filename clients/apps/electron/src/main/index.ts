@@ -547,6 +547,7 @@ function installStatusTray() {
     onMenuOpened: () => appContext?.statusTrayUsageOpened(),
     onPointToAsk: startPointToAsk,
     onQuickChat: () => appContext?.startQuickChat(),
+    onQuickCua: () => appContext?.startQuickCua(),
     onRefreshUsage: () => appContext?.refreshStatusTrayUsage(),
     productName: releaseConfig.productName,
     version: displayVersion,
@@ -823,7 +824,12 @@ function createHybridPasskeys() {
     return undefined;
   const scanner = loadCableScannerAddon({ isPackaged: app.isPackaged, logger: log });
   return scanner.loaded
-    ? new HybridPasskeys({ clock: mainClock, logger: log, scanner })
+    ? new HybridPasskeys({
+        clock: mainClock,
+        logger: log,
+        scanner,
+        resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+      })
     : undefined;
 }
 
@@ -1334,6 +1340,27 @@ const openCommaShortcut = new OpenCommaShortcut(globalShortcut, requestOpenMainA
 const quickChatShortcut = new OpenCommaShortcut(globalShortcut, () => {
   appContext?.startQuickChat();
 });
+// Quick CUA's chord (⌥Space), held while it can run (macOS). Held already, by another app or by Quick Chat's own
+// chord, Quick CUA keeps only its menu-bar row.
+const quickCuaShortcut = new OpenCommaShortcut(globalShortcut, () => {
+  appContext?.startQuickCua();
+});
+function followQuickCuaShortcut(available: boolean): string | undefined {
+  try {
+    quickCuaShortcut.set(
+      available
+        ? {
+            key: "space",
+            modifiers: { alt: true, control: false, meta: false, shift: false },
+          }
+        : null
+    );
+    return available ? "Alt+Space" : undefined;
+  } catch {
+    log.info("Quick CUA's shortcut is held elsewhere; its menu-bar row starts it.");
+    return undefined;
+  }
+}
 function startPointToAsk() {
   if (closingMainServices || !appContext?.pointToAsk?.enabled) return;
   appContext.pointToAsk.startPicking();
@@ -1419,12 +1446,12 @@ function openPointToAskWindow(
 ): PointToAskWindow {
   const win = ensurePickerWindow();
   const cursor = screen.getCursorScreenPoint();
-  const display = screen.getDisplayNearestPoint(cursor);
+  let display = screen.getDisplayNearestPoint(cursor);
   cancelPicker = cancel;
   pickerFocusGuard?.begin(onBlur);
   win.setBounds(display.bounds);
   win.setIgnoreMouseEvents(false);
-  const origin = win.getBounds();
+  let origin = win.getBounds();
   const stop = mainClock.setTimer(15000, cancel);
   let escape = false;
   let anchored = false;
@@ -1440,6 +1467,15 @@ function openPointToAskWindow(
     originX: origin.x,
     originY: origin.y,
     cursor: { x: cursor.x, y: cursor.y },
+    moveToPoint(x, y) {
+      const nextDisplay = screen.getDisplayNearestPoint({ x, y });
+      if (nextDisplay.id !== display.id) {
+        display = nextDisplay;
+        win.setBounds(display.bounds);
+        origin = win.getBounds();
+      }
+      return { originX: origin.x, originY: origin.y };
+    },
     anchor(target) {
       // Reserve space for four lines plus the same shadow as the expanded panel.
       const yOffset = target.y - origin.y < 40 ? 0 : 38;
@@ -1481,6 +1517,7 @@ const pointToAskShortcut = new OpenCommaShortcut(globalShortcut, startPointToAsk
 app.on("will-quit", () => {
   openCommaShortcut.dispose();
   quickChatShortcut.dispose();
+  quickCuaShortcut.dispose();
   pointToAskShortcut.dispose();
   statusMenu.dispose();
 });
@@ -1859,10 +1896,12 @@ async function createElectronMainContext() {
       statusTray?.update(statusTrayContent);
     },
     onStatusTrayChanged: (content) => {
+      const quickCuaAccelerator = followQuickCuaShortcut(content.quickCua === true);
       statusTrayContent = {
         ...content,
         locale: statusTrayContent.locale,
         settingsAccelerator: statusTrayContent.settingsAccelerator,
+        ...(quickCuaAccelerator ? { quickCuaAccelerator } : {}),
       };
       statusTray?.update(statusTrayContent);
     },
@@ -2038,6 +2077,13 @@ async function createElectronMainContext() {
                 ),
             createThumbnail: (path: string, size: { width: number; height: number }) =>
               nativeImage.createThumbnailFromPath(path, size),
+            onScreenLock: (cb: (locked: boolean) => void) => {
+              const on = () => cb(true);
+              const off = () => cb(false);
+              powerMonitor.on("lock-screen", on).on("unlock-screen", off);
+              return () =>
+                void powerMonitor.off("lock-screen", on).off("unlock-screen", off);
+            },
             pickDocFolder: async () => {
               const result = await dialog.showOpenDialog({
                 properties: ["openDirectory"],

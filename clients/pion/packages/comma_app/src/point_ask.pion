@@ -210,10 +210,13 @@ fn point_drag_rect(sx : Double, sy : Double, ex : Double, ey : Double) -> (Doubl
 
 pub fn point_ask_overlay_node(root : view::View, state : signals::Signal[PointAskUiState],
   on_hover : () -> Unit, on_pick : () -> Unit, on_cancel : () -> Unit,
-  on_select_region~ : ((Double, Double, Double, Double)) -> Unit = fn(_) { () }) -> Unit {
+  on_select_region~ : ((Double, Double, Double, Double)) -> Unit = fn(_) { () },
+  ended~ : signals::Signal[Int] = signals::signal(0)) -> Unit {
   let drag_box : signals::Signal[Option[(Double, Double, Double, Double)]] = signals::signal(None)
   let drag_start : signals::Ref[Option[(Double, Double)]] = signals::ref_new(None)
   let drag_active : signals::Ref[Bool] = signals::ref_new(false)
+  // (a window kept for the next selection: no drag of the last one carried into it)
+  root.reacts(fn() { ended.get() }, fn(_) { drag_start.v = None; drag_active.v = false; drag_box.set(None) }, at_start=false)
   let active_drag = fn() -> Option[(Double, Double, Double, Double)] {
     let s = state.get()
     if s.input_top.is_some() {
@@ -725,7 +728,8 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
   on_interactive~ : (Bool) -> Unit = fn(_) { () },
   on_voice_guard~ : () -> Bool = fn() { true },
   on_fill_back~ : (String) -> Unit = fn(_) { () },
-  on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set(text) }) -> Unit {
+  on_copy~ : (String) -> Unit = fn(text) { ui::clipboard_set(text) },
+  ended~ : signals::Signal[Int] = signals::signal(0)) -> Unit {
   let (side,top,bottom) = point_shadow_insets
   let pad = comma_tokens::space_xl; let gap = comma_tokens::space_lg
   let field = ui::Field::new()
@@ -798,6 +802,8 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
     }
     None => ()
   }
+  // (a panel kept for the next selection: none of the last one's words, dictation or error carried into it)
+  root.reacts(fn() { ended.get() }, fn(_) { cancel_voice(); field.set(""); voice_error.set("") }, at_start=false)
   let submit_wrapped = fn(text : String) -> Unit {
     cancel_voice()
     voice_error.set("")
@@ -936,15 +942,15 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
       point_row(header)
       let _ = header.height(.Is(Some(router_header_height))).padding(.Is((pad,0.0,pad,0.0)))
       let _ = header.box(fn(label) { let _ = label.grow(.Is(1.0)); point_label(label,state) })
-      let _ = comma_ui::icon_button_node(header,ic("XIcon"),fn() { msg("common_close") },close_wrapped,size=.Xs)
-        .width(.Is(Some(router_header_button))).height(.Is(Some(router_header_button)))
+      // (PointToAskSurface.tsx: `<CloseButton size="lg">`, 28 across with its 20 X)
+      let _ = comma_ui::close_button_node(header,fn() { msg("common_close") },close_wrapped,size=.CloseLg)
       let _ = header.box(fn(rule) {
         let _ = rule.over(.Is(true),edges=(Some(0.0),None,Some(0.0),Some(0.0))).height(.Is(Some(comma_tokens::border_width_default)))
           .ground(.By(fn() { comma_ui::colors().border_secondary })).points(.Is(false))
       })
       match morph { Some(m) => point_morph_look(header, m.header, -2.0, 0.72); None => () }
     })
-    let body = content.box(fn(v) { let _ = v.padding(.Is((pad,gap,pad,gap))).gap(.Is(gap)) })
+    let body = content.box(fn(v) { let _ = v.padding(.Is((0.0,gap,0.0,gap))).gap(.Is(gap)) })
     let show_thinking = fn() {
       let s = state.get()
       s.awaiting && s.draft_text == "" && s.answer == ""
@@ -958,7 +964,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
       let _ = t_slot.box(fn(port) {
         let _ = port.max_height(.Is(Some(comma_ui::tw(64.0)))).clips(.Is(true)).min_width(.Is(Some(0.0)))
           .scrolls(scroll, fn(inner) {
-            let _ = inner.padding(.Is((0.0, comma_tokens::space_xs, 0.0, comma_tokens::space_xs))).gap(.Is(gap)).min_width(.Is(Some(0.0)))
+            let _ = inner.padding(.Is((pad, comma_tokens::space_xs, pad, comma_tokens::space_xs))).gap(.Is(gap)).min_width(.Is(Some(0.0)))
             let _ = inner.show(fn() { state.get().question != "" && !state.get().failed }, fn(q) {
               let _ = q.box(fn(row) {
                 let _ = row.row(.Is(true)).lies_along(.Is(.End)).padding(.Is((0.0,0.0,0.0,7.0))).min_width(.Is(Some(0.0)))
@@ -1023,7 +1029,7 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
                     1.0 + 0.0125 * (1.0 - (breath.phase() * 6.283185307179586).cos())
                   }))
                   let _ = comma_ui::product_mark_node(b, side=comma_tokens::space_xl, ink=fn() { comma_ui::colors().text_primary })
-                  slot_words(b, thinking_label, thinking_label, true, scroll, breath)
+                  slot_words(b, thinking_label, thinking_label, true, scroll, [breath])
                 })
                 match morph {
                   Some(m) => point_morph_look(row, m.thinking, 8.0, 0.0, from_scale=0.97, about=view::Pivot::At(0.0, 1.0))
@@ -1040,25 +1046,32 @@ pub fn point_ask_panel_node(root : view::View, state : signals::Signal[PointAskU
         }, at_start=false)
       })
     })
-    let _ = body.show(fn() { state.get().notice.is_some() },fn(notice) {
-      let _ = notice.padding(.Is((gap,gap,gap,gap))).gap(.Is(comma_tokens::space_md))
-        .radius(.Is(comma_tokens::radius_lg)).ground(.By(fn() { comma_ui::colors().bg_tertiary }))
-      let _ = notice.box(fn(t) {
-        let _ = t.words(.By(fn() { if state.get().notice.unwrap_or(false) {
-          en_zh("This answer includes other messages. Open Home to read it.","回答合并了其他消息，请到主对话查看。")
-        } else { en_zh("Open Home to check which question this answers.","无法确认回复对应的问题，请到主对话查看。") } }),
-          look=comma_ui::words_in(comma_tokens::type_small,wrap=true)).ink(.By(fn() { comma_ui::colors().text_secondary }))
-      })
-      let _ = notice.box(fn(action) {
-        point_row(action)
-        let _ = comma_ui::button_node(action,fn() { en_zh("Open in main window","在主窗口打开") },open_main_wrapped,size=.Sm,hierarchy=.LinkColor)
+    let _ = body.show(fn() { state.get().notice.is_some() },fn(n_slot) {
+      let _ = n_slot.padding(.Is((pad,0.0,pad,0.0)))
+      let _ = n_slot.box(fn(notice) {
+        let _ = notice.padding(.Is((gap,gap,gap,gap))).gap(.Is(comma_tokens::space_md))
+          .radius(.Is(comma_tokens::radius_lg)).ground(.By(fn() { comma_ui::colors().bg_tertiary }))
+        let _ = notice.box(fn(t) {
+          let _ = t.words(.By(fn() { if state.get().notice.unwrap_or(false) {
+            msg("point_to_ask_mixed")
+          } else { msg("point_to_ask_missing") } }),
+            look=comma_ui::words_in(comma_tokens::type_small,wrap=true)).ink(.By(fn() { comma_ui::colors().text_secondary }))
+        })
+        let _ = notice.box(fn(action) {
+          point_row(action)
+          let _ = comma_ui::button_node(action,fn() { msg("point_to_ask_open") },open_main_wrapped,size=.Sm,hierarchy=.LinkColor)
+        })
       })
     })
-    let _ = body.show(fn() { state.get().failed },fn(err) {
-      let _ = err.padding(.Is((gap,gap,gap,gap))).radius(.Is(comma_tokens::radius_lg)).ground(.By(fn() { comma_ui::colors().bg_tertiary }))
-      let _ = err.box(fn(t) { let _ = t.words(.By(fn() { en_zh("Send failed. Try again.","发送失败，请重试。") }),look=comma_ui::words_in(comma_tokens::type_small)).ink(.By(fn() { comma_ui::colors().text_error_primary })) })
+    let _ = body.show(fn() { state.get().failed },fn(e_slot) {
+      let _ = e_slot.padding(.Is((pad,0.0,pad,0.0)))
+      let _ = e_slot.box(fn(err) {
+        let _ = err.padding(.Is((gap,gap,gap,gap))).radius(.Is(comma_tokens::radius_lg)).ground(.By(fn() { comma_ui::colors().bg_tertiary }))
+        let _ = err.box(fn(t) { let _ = t.words(.By(fn() { msg("point_to_ask_send_failed") }),look=comma_ui::words_in(comma_tokens::type_small)).ink(.By(fn() { comma_ui::colors().text_error_primary })) })
+      })
     })
     let _ = body.show(fn() { state.get().notice.is_none() },fn(slot) {
+      let _ = slot.padding(.Is((pad,0.0,pad,0.0)))
       point_composer(slot,state,field,voice_error,model,voice_busy,start_voice,submit_wrapped,auto_focus,false)
       match morph { Some(m) => point_morph_look(slot, m.composer, -6.0, 0.0); None => () }
     })
@@ -1097,7 +1110,7 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
       let _ = bar.box(fn(inner) {
         let _ = inner.grow(.Is(1.0)).shrink(.Is(1.0)).min_width(.Is(Some(0.0)))
         let _ = inner.alpha(.By(fn() { if voice_busy() { 0.0 } else { 1.0 } }))
-        let input = ui::field(inner,field,placeholder=en_zh("Ask about this…","针对此处提问…"),label=en_zh("Question","问题"),
+        let input = ui::field(inner,field,placeholder=msg("point_to_ask_placeholder"),label=msg("point_to_ask_question"),
           min_lines=1,max_lines=1,max_length=4096,enter_sends=true,submitted=fn(_) { send() },
           size_by=fn() { comma_tokens::type_small.size },line=comma_tokens::type_small.line,
           colors_by=fn() { let c = comma_ui::colors(); (c.text_primary,c.text_placeholder,c.fg_brand_primary) })
@@ -1119,7 +1132,7 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
           })
           ctrls.switch_by(filled, fn(v, has_text) {
             if has_text {
-              composer_send(v, fn() { en_zh("Send","发送") }, send, disabled)
+              composer_send(v, fn() { msg("common_send") }, send, disabled)
             } else {
               let _ = round_button(v, ic("MicrophoneFilledIcon"), fn() { msg("ui_ai_voice_input") }, start_voice,
                 fn() { let c = comma_ui::colors(); if waiting() { c.ai_input_panel_bg_disabled } else { c.button_primary_bg } },
@@ -1138,7 +1151,7 @@ fn point_composer(slot : view::View, state : signals::Signal[PointAskUiState], f
           None => ()
         }
       } else {
-        composer_send(bar,fn() { en_zh("Send","发送") },send,disabled)
+        composer_send(bar,fn() { msg("common_send") },send,disabled)
       }
     })
     let _ = wrap.show(fn() { voice_error.get() != "" }, fn(err_slot) {

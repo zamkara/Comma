@@ -27,6 +27,10 @@ import { useVoiceSettingsCategory } from "./voice/useVoiceSettingsCategory";
 import { usePersonalMeetingSettings } from "./meetings/usePersonalMeetingSettings";
 import { useMeetingRecordingRecovery } from "./meetings/useMeetingRecordingRecovery";
 import { openTaskTarget } from "./tasks/openTaskTarget";
+import { NewStationTaskDialog } from "./tasks/station/NewStationTaskDialog";
+
+// The settings' editor of `/new-task`'s choices is never closed by itself.
+const closeNothing = () => {};
 import { useRouter } from "@tanstack/react-router";
 import { useSignalIntegration } from "./signal/useSignalIntegration";
 import { useIMessageIntegration } from "./imessage/useIMessageIntegration";
@@ -188,6 +192,7 @@ const guestHiddenSettingsSectionIds = new Set([
   "general.tone",
   "general.system-prompt",
   "general.airdrop",
+  "general.new-task",
   // A guest Session has no onboarding to replay.
   "general.onboarding",
 ]);
@@ -713,17 +718,6 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
             getNativeBridge()
               .proactivity.setPaused({ paused })
               .then(() => undefined),
-          onUnmuteApp: (bundleId) =>
-            getNativeBridge()
-              .proactivity.unmuteApp({ bundleId })
-              .then(() => undefined),
-          ...(getNativeBridge().os === "macos" && {
-            onOpenFilesSettings: () => {
-              void getNativeBridge()
-                .macApps.openPrivacySettings({ requirement: "files_and_folders" })
-                .catch(() => undefined);
-            },
-          }),
           onRequestAccessibility: () => {
             void getNativeBridge().proactivity.openAccessibilityPermission({});
           },
@@ -1666,6 +1660,43 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                         },
                       ]
                     : []),
+                ],
+              },
+              {
+                id: "general.new-task",
+                title: m.settings_new_task_title(),
+                items: [
+                  {
+                    id: "new-task.remember",
+                    title: m.settings_new_task_remember(),
+                    description: m.settings_new_task_remember_description(),
+                    keywords: [
+                      "/new-task",
+                      "new task",
+                      "remember",
+                      "记住选择",
+                      "新建任务",
+                    ],
+                    control: {
+                      type: "toggle",
+                      checked: clientSettings.settings.slashNewTaskRemember,
+                      disabled: clientSettingsPending,
+                      onChange: (event) =>
+                        void clientSettings.update({
+                          slashNewTaskRemember: event.target.checked,
+                        }),
+                    },
+                    // What `/new-task` then makes, chosen as on its card: in this workspace, on this device.
+                    content:
+                      clientSettings.settings.slashNewTaskRemember &&
+                      activeWorkspaceId ? (
+                        <NewStationTaskDialog
+                          choiceEditor
+                          onClose={closeNothing}
+                          workspace={activeWorkspaceId}
+                        />
+                      ) : null,
+                  },
                 ],
               },
               // AirDrop reception exists only in the macOS desktop app.
@@ -3013,6 +3044,33 @@ function AppSettingsPage({ additionalSystemCategories = [] }: AppSettingsRoutePr
                   },
                 ],
               },
+              // Quick Control Computer runs beside Quick Chat's helper, on macOS.
+              ...(appPreferences?.quickChatSupported && !quickChatOnWindows
+                ? [
+                    {
+                      id: "debug.quick-control-computer",
+                      title: m.settings_debug_quick_control_computer_title(),
+                      items: [
+                        {
+                          id: "debug.quick-control-computer.enabled",
+                          title: m.settings_debug_quick_control_computer(),
+                          description:
+                            m.settings_debug_quick_control_computer_description(),
+                          control: {
+                            type: "toggle" as const,
+                            checked:
+                              clientSettings.settings.quickControlComputerEnabled,
+                            disabled: clientSettingsPending,
+                            onChange: (event: { target: { checked: boolean } }) =>
+                              void clientSettings.update({
+                                quickControlComputerEnabled: event.target.checked,
+                              }),
+                          },
+                        },
+                      ],
+                    },
+                  ]
+                : []),
               {
                 id: "debug.personal-meeting-bot",
                 title: m.settings_debug_personal_meeting_bot_title(),

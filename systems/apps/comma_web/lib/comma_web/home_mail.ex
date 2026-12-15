@@ -3,15 +3,12 @@ defmodule CommaWeb.HomeMail do
   alias SalixIM.{ConversationServer, Conversations, MailInteraction}
   alias CommaWeb.ProactiveMail
 
-  # The Router's view of the owner's reminders, watches and message budget.
+  # The Router's view of the owner's reminders, watches and proactive state.
   def status(user, session, group) do
     with {:ok, workspace, ctx, home} <- authorize(user, session, group),
          {:ok, conversation} <- Conversations.get_group_conversation_record(group, home),
          {:ok, monitors} <- CommaWeb.ProactiveWatch.status(ctx) do
       entries = sources(conversation, user["id"])
-
-      # The Home Conversation records each spend on this clock.
-      now = SystemsClock.system_time(:millisecond)
 
       {:ok,
        %{
@@ -28,7 +25,6 @@ defmodule CommaWeb.HomeMail do
          # The owner's virtual notebook in Drive's System Files, when sole member.
          "notebook" => CommaWeb.ProactiveNotebook.locate(workspace, user["id"])
        }
-       |> Map.merge(MailInteraction.budget_status(conversation, user["id"], now, &budget/1))
        |> Map.merge(CommaWeb.ProactiveNotebook.pool_lists(workspace, user["id"]))}
     end
   end
@@ -63,9 +59,6 @@ defmodule CommaWeb.HomeMail do
     }
   end
 
-  defp budget({:open, remaining}), do: %{"remaining" => remaining, "next_at" => nil}
-  defp budget({:closed, next_at}), do: %{"remaining" => 0, "next_at" => next_at}
-
   @command_fields ~w(key action generation request_id run_at task_id reason)
 
   def action(user, session, group, args) do
@@ -78,7 +71,7 @@ defmodule CommaWeb.HomeMail do
           draft_action(user, session, ctx, home, args)
 
         action when action in ~w(snooze handled resume link_task notify quiet) ->
-          mutate(ctx, home, args)
+          mutate(workspace, ctx, home, args)
           |> maybe_enqueue_unread_fallback(workspace, user, home, args)
           |> maybe_close_obligations(workspace, user, args)
 
@@ -95,6 +88,12 @@ defmodule CommaWeb.HomeMail do
          home,
          %{"action" => "notify"} = args
        ) do
+    request_id =
+      case entry["home_message_id"] do
+        id when is_binary(id) and id != "" -> "direct:" <> id
+        _ -> args["request_id"]
+      end
+
     _ =
       CommaWeb.ProactiveUnreadFallback.maybe_enqueue(
         workspace,
@@ -102,7 +101,7 @@ defmodule CommaWeb.HomeMail do
         home,
         args["key"],
         entry,
-        args["request_id"]
+        request_id
       )
 
     result
@@ -110,26 +109,68 @@ defmodule CommaWeb.HomeMail do
 
   defp maybe_enqueue_unread_fallback(result, _workspace, _user, _home, _args), do: result
 
+  @synthetic_account_ids ~w(task station_task proactive_root routine internal)
+
   defp maybe_close_obligations(
-         {:ok, %{"source_url" => url}} = result,
+         {:ok, %{"source_url" => url} = entry} = result,
          workspace,
          %{"id" => user_id},
          %{"action" => "handled"}
        )
        when is_binary(url) and url != "" do
-    reconcile_handled_obligation(workspace, user_id, url)
+    reconcile_handled_obligation(
+      workspace,
+      user_id,
+      url,
+      interaction_source_id(entry),
+      entry["message_id"],
+      entry["thread_id"]
+    )
+
     result
   end
 
   defp maybe_close_obligations(result, _workspace, _user, _args), do: result
 
-  defp reconcile_handled_obligation(%{"id" => workspace_id}, user_id, url)
+  defp interaction_source_id(%{"account_id" => id})
+       when is_binary(id) and id != "" and id not in @synthetic_account_ids,
+       do: id
+
+  defp interaction_source_id(_entry), do: nil
+
+  defp reconcile_handled_obligation(
+         %{"id" => workspace_id},
+         user_id,
+         url,
+         source_id,
+         message_id,
+         thread_id
+       )
        when is_binary(workspace_id) and is_binary(user_id) and is_binary(url) and url != "" do
     case Comma.Recommendations.get_runtime_profile(workspace_id, user_id) do
       {:ok, profile} ->
-        _ = Comma.OpenThreads.resolve_by_url(profile.id, url, corrected?: true)
-        _ = Comma.MemberSourceItems.clear_due_by_url(profile.id, url)
-        :ok
+        case resolve_handled_gmail_url(profile.id, source_id, url, message_id, thread_id) do
+          {:ok, target_url} ->
+            resolve_opts =
+              if is_binary(source_id) and source_id != "",
+                do: [corrected?: true, source_id: source_id],
+                else: [corrected?: true]
+
+            _ = Comma.OpenThreads.resolve_by_url(profile.id, target_url, resolve_opts)
+
+            _ =
+              Comma.MemberSourceItems.clear_due_by_url(
+                profile.id,
+                target_url,
+                SystemsClock.utc_now(),
+                source_id: source_id
+              )
+
+            :ok
+
+          :conflict ->
+            :ok
+        end
 
       _ ->
         :ok
@@ -138,7 +179,135 @@ defmodule CommaWeb.HomeMail do
     _ -> :ok
   end
 
-  defp reconcile_handled_obligation(_workspace, _user_id, _url), do: :ok
+  defp reconcile_handled_obligation(
+         _workspace,
+         _user_id,
+         _url,
+         _source_id,
+         _message_id,
+         _thread_id
+       ),
+       do: :ok
+
+  @gmail_message_folders ~w(inbox all spam sent)
+  @gmail_id_regex ~r/^[A-Za-z0-9_-]{1,128}$/
+  @synthetic_thread_prefixes ~w(routine: meeting_prep: loop: left:)
+
+  # Distinguishes three states for canonical `authuser` Gmail message URLs with
+  # a real (non-synthetic) Gmail `message_id`:
+  # - `{:ok, url}`: keep the original URL when identity is consistent (or no pool row matches).
+  # - `{:ok, candidate}`: replace (never union) an unmatched URL with the unique
+  #   same-`(profile_id, source_id)` pool URL sharing the same mailbox and `message_id`.
+  # - `:conflict`: skip both `OpenThreads` and `MemberSourceItems` side effects
+  #   so neither side is closed when URL and `message_id`/pool row disagree.
+  # Non-Gmail, non-`authuser`, and synthetic-observation entries keep `{:ok, url}`.
+  defp resolve_handled_gmail_url(profile_id, source_id, url, message_id, thread_id) do
+    case parse_gmail_message_url(url) do
+      {:ok, mailbox, url_msg_id} ->
+        cond do
+          not real_gmail_message_id?(message_id, thread_id) ->
+            {:ok, url}
+
+          url_msg_id != message_id ->
+            :conflict
+
+          not (is_binary(source_id) and source_id != "") ->
+            {:ok, url}
+
+          true ->
+            case Comma.MemberSourceItems.url_match_identities(profile_id, source_id, url) do
+              [] ->
+                resolve_unmatched_gmail_url(profile_id, source_id, url, mailbox, message_id)
+
+              matches ->
+                if Enum.all?(matches, &matching_pool_row?(&1, mailbox, message_id)),
+                  do: {:ok, url},
+                  else: :conflict
+            end
+        end
+
+      :error ->
+        {:ok, url}
+    end
+  end
+
+  defp resolve_unmatched_gmail_url(profile_id, source_id, url, mailbox, message_id) do
+    case Comma.MemberSourceItems.unique_url_by_message_id(profile_id, source_id, message_id) do
+      nil ->
+        {:ok, url}
+
+      candidate ->
+        case parse_gmail_message_url(candidate) do
+          {:ok, ^mailbox, ^message_id} ->
+            matches =
+              Comma.MemberSourceItems.url_match_identities(profile_id, source_id, candidate)
+
+            if Enum.all?(matches, &matching_pool_row?(&1, mailbox, message_id)),
+              do: {:ok, candidate},
+              else: :conflict
+
+          _ ->
+            :conflict
+        end
+    end
+  end
+
+  defp matching_pool_row?({"gmail", row_url, pid_mid}, mailbox, message_id) do
+    mid_ok? = pid_mid in [nil, ""] or pid_mid == message_id
+
+    url_ok? =
+      case parse_gmail_message_url(row_url) do
+        {:ok, ^mailbox, ^message_id} -> true
+        {:ok, _other_mb, _other_mid} -> false
+        :error -> true
+      end
+
+    mid_ok? and url_ok?
+  end
+
+  defp matching_pool_row?(_other, _mailbox, _message_id), do: false
+
+  defp real_gmail_message_id?(message_id, thread_id) do
+    is_binary(message_id) and Regex.match?(@gmail_id_regex, message_id) and
+      not (is_binary(thread_id) and String.starts_with?(thread_id, @synthetic_thread_prefixes))
+  end
+
+  defp parse_gmail_message_url(href) when is_binary(href) do
+    if CommaWeb.RecommendationGmailPreview.supported_href?(href) do
+      case URI.parse(href) do
+        %URI{port: port, path: "/mail/", query: query, fragment: fragment}
+        when port in [nil, 443] and is_binary(query) and is_binary(fragment) ->
+          with {:ok, mailbox} <- gmail_authuser(query),
+               [folder, msg_id] <- String.split(fragment, "/", parts: 2),
+               true <-
+                 folder in @gmail_message_folders and Regex.match?(@gmail_id_regex, msg_id) do
+            {:ok, mailbox, msg_id}
+          else
+            _ -> :error
+          end
+
+        _ ->
+          :error
+      end
+    else
+      :error
+    end
+  end
+
+  defp parse_gmail_message_url(_href), do: :error
+
+  defp gmail_authuser(query) do
+    case query |> URI.query_decoder() |> Enum.to_list() do
+      [{"authuser", value}] when is_binary(value) ->
+        trimmed = String.trim(value)
+        if trimmed != "", do: {:ok, String.downcase(trimmed)}, else: :error
+
+      _ ->
+        :error
+    end
+  rescue
+    ArgumentError -> :error
+  end
 
   @doc false
   def retire_completed_task(command, ctx, home) do
@@ -254,7 +423,7 @@ defmodule CommaWeb.HomeMail do
          {:ok, mail} <- ProactiveMail.read(Map.take(args, ~w(message_id connection_id)), ctx),
          key = MailInteraction.key(mail["source"]["connection_id"], mail["thread_id"]),
          {:ok, value, ^user} <- entry(ctx, home, key) do
-      mutate(ctx, home, %{
+      mutate(workspace, ctx, home, %{
         "action" => "handled",
         "key" => key,
         "generation" => value["generation"],
@@ -486,26 +655,35 @@ defmodule CommaWeb.HomeMail do
     end
   end
 
-  defp mutate(ctx, home, args) do
+  defp mutate(workspace, ctx, home, args) do
     case entry(ctx, home, args["key"]) do
       {:error, :mail_source_not_found} -> finish_pre_split(ctx, home, args)
-      found -> mutate_entry(ctx, home, args, found)
+      found -> mutate_entry(workspace, ctx, home, args, found)
     end
   end
 
-  defp mutate_entry(ctx, home, args, found) do
+  defp mutate_entry(workspace, ctx, home, args, found) do
     with {:ok, value, user} <- found,
          :ok <- expected_generation(value, args),
          :ok <- quietable_account(value, args),
-         {:ok, _} <- resume_pending(ctx, home, user, value) do
+         :ok <- if(args["action"] == "resume", do: :ok, else: valid_action_target(args, ctx)),
+         {:ok, resumed_direct} <-
+           resume_pending(workspace, ctx, home, user, value,
+             enqueue_direct_fallback?: args["action"] not in ~w(handled snooze quiet)
+           ) do
       if args["action"] == "resume" do
         with {:ok, current, _} <- entry(ctx, home, args["key"]),
              do: {:ok, MailInteraction.public(current)}
       else
-        with :ok <- valid_action_target(args, ctx) do
-          command = Map.take(args, @command_fields)
+        command = Map.take(args, @command_fields)
 
-          ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command)
+        case ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command) do
+          {:ok, _} = ok ->
+            ok
+
+          error ->
+            maybe_enqueue_deferred_direct_fallback(workspace, user, home, resumed_direct)
+            error
         end
       end
     end
@@ -555,16 +733,57 @@ defmodule CommaWeb.HomeMail do
       else: {:error, :mail_source_changed}
   end
 
-  defp resume_pending(_ctx, _home, _user, %{"pending" => nil}), do: {:ok, nil}
+  defp resume_pending(_workspace, _ctx, _home, _user, %{"pending" => nil}, _opts), do: {:ok, nil}
 
-  defp resume_pending(ctx, home, user, value) do
+  defp resume_pending(workspace, ctx, home, user, value, opts) do
     case value["pending"] do
       nil ->
         {:ok, nil}
 
       %{"command" => command} ->
-        ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command)
+        case ConversationServer.mail_interaction(ctx.group_id, home, user, ctx.agent_id, command) do
+          {:ok, resumed_entry} ->
+            direct_info =
+              if command["action"] == "present" and is_map(command["direct_home"]) and
+                   is_binary(command["key"]) and is_binary(command["request_id"]) do
+                %{key: command["key"], entry: resumed_entry, request_id: command["request_id"]}
+              else
+                nil
+              end
+
+            if direct_info && Keyword.get(opts, :enqueue_direct_fallback?, false) do
+              maybe_enqueue_deferred_direct_fallback(workspace, user, home, direct_info)
+              {:ok, nil}
+            else
+              {:ok, direct_info}
+            end
+
+          error ->
+            error
+        end
     end
+  end
+
+  defp maybe_enqueue_deferred_direct_fallback(_workspace, _user, _home, nil), do: :ok
+
+  defp maybe_enqueue_deferred_direct_fallback(
+         workspace,
+         user,
+         home,
+         %{key: key, entry: entry, request_id: request_id}
+       ) do
+    _ =
+      CommaWeb.ProactiveDirectHome.enqueue_unread_fallback(
+        workspace,
+        user,
+        home,
+        key,
+        entry,
+        request_id,
+        Comma.Accounts.present?(user)
+      )
+
+    :ok
   end
 
   def receive_schedule(payload, opts) do
@@ -581,17 +800,23 @@ defmodule CommaWeb.HomeMail do
 
       cond do
         pending_due ->
-          with {:ok, _, ctx, home} <-
+          with {:ok, workspace, ctx, home} <-
                  authorize(%{"id" => value["owner_id"]}, %{}, payload["group_id"]),
-               {:ok, _} <- resume_pending(ctx, home, value["owner_id"], value),
+               {:ok, _} <-
+                 resume_pending(workspace, ctx, home, value["owner_id"], value,
+                   enqueue_direct_fallback?: true
+                 ),
                do: {:ok, :fired}
 
         is_map(value) and value["state"] == "snoozed" and
           value["generation"] == payload["generation"] and
             value["schedule_id"] == opts[:schedule_id] ->
-          with {:ok, _, ctx, home} <-
+          with {:ok, workspace, ctx, home} <-
                  authorize(%{"id" => value["owner_id"]}, %{}, payload["group_id"]),
-               {:ok, _} <- resume_pending(ctx, home, value["owner_id"], value),
+               {:ok, _} <-
+                 resume_pending(workspace, ctx, home, value["owner_id"], value,
+                   enqueue_direct_fallback?: true
+                 ),
                {:ok, fresh_conv} <-
                  Conversations.get_group_conversation_record(ctx.group_id, home) do
             fresh = MailInteraction.entries(fresh_conv)[payload["key"]]

@@ -6,15 +6,16 @@ defmodule SalixIM.Ports.CmftVoice do
   A Swarm whose Router runs on CMFT (`execution_mode: "cmft"`, not
   `workers_only`) has one public voice: that Router. Slack Triage effects and
   group triage hand their work to the Router there instead of answering in
-  the chat. An AI colleague, on probation (`:lead`) or confirmed
-  (`:operator`), speaks only through its Router and wakes only for batches
-  whose triggering human senders prove `:internal_only`
-  (`SalixIM.OperatorAudience`): group triage checks sender audience before
+  the chat. An AI colleague (`:operator`) speaks only through
+  its Router and wakes only for batches
+  whose senders prove `:internal_only` (`SalixIM.OperatorAudience` — on
+  Slack, human senders plus live-verified workspace root bots/apps with a
+  per-channel sliding-window cap on bot-only wakes; on Feishu/Lark, human
+  senders only): group triage checks sender audience before
   evaluation and before Router handoff (including full-CMFT `:router` Groups
   marked `operator`), decides whether to wake the Router for an internal
   colleague's batch, and the Router decides what to say and when to ask its
-  lead first on probation (`SalixIM.GroupTriage`). The two values tell
-  the hand-off whether the colleague is on probation. A paused AI colleague
+  lead first (`SalixIM.GroupTriage`). A paused AI colleague
   (`:paused`) is silent: group triage evaluates nothing, and
   `swarm_paused?/1` keeps people's messages from its Router.
   `Salix.App.configure/0` binds `BridgeForTeams.TriageDelegation.triage_voice/1`
@@ -26,14 +27,14 @@ defmodule SalixIM.Ports.CmftVoice do
   """
 
   @callback triage_voice(group_id :: String.t()) ::
-              {:ok, :router | :triage | :lead | :operator | :paused} | {:error, term()}
+              {:ok, :router | :triage | :operator | :paused} | {:error, term()}
 
   @callback swarm_paused?(group_id :: String.t()) :: {:ok, boolean()} | {:error, term()}
 
   @optional_callbacks swarm_paused?: 1
 
   @spec triage_voice(String.t()) ::
-          {:ok, :router | :triage | :lead | :operator | :paused} | {:error, term()}
+          {:ok, :router | :triage | :operator | :paused} | {:error, term()}
   def triage_voice(group_id) when is_binary(group_id) and group_id != "" do
     impl().triage_voice(group_id)
   rescue

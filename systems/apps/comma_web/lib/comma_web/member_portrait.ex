@@ -183,11 +183,13 @@ defmodule CommaWeb.MemberPortrait do
              tail: @home_history_limit,
              limit: @home_history_limit
            ),
+         history_with_questions =
+           preload_missing_questions(ctx.group_id, home, history) ++ history,
          pool_items =
            profile.id
            |> Comma.MemberSourceItems.current()
            |> Enum.flat_map(&(&1.items || [])),
-         mail_interactions = home_mail_interactions(ctx.group_id, home),
+         mail_interactions = home_mail_interactions(ctx.group_id, home, profile.user_id),
          extra = %{
            "memory" => memory_notes(agent),
            "tasks" => recent_tasks(ctx.group_id, profile.user_id, workspace),
@@ -199,7 +201,7 @@ defmodule CommaWeb.MemberPortrait do
                profile,
                pool_items,
                mail_interactions,
-               history,
+               history_with_questions,
                SystemsClock.system_time(:millisecond)
              )
              |> filter_feedback_signals_with_jev(ctx)
@@ -207,7 +209,7 @@ defmodule CommaWeb.MemberPortrait do
          input =
            input(
              own,
-             history,
+             history_with_questions,
              statements(note),
              handle,
              own_work_from_items(pool_items),
@@ -299,10 +301,68 @@ defmodule CommaWeb.MemberPortrait do
 
   defp read_note(_agent), do: {:error, :router_unavailable}
 
-  defp home_mail_interactions(group_id, home) do
+  @missing_question_limit 8
+
+  @doc false
+  def preload_missing_questions(group_id, home, history) when is_list(history) do
+    present_ids =
+      for %{"actor_type" => "agent"} = msg <- history,
+          id = msg["message_id"] || msg["id"],
+          is_binary(id) and id != "",
+          into: MapSet.new(),
+          do: id
+
+    history
+    |> Enum.reverse()
+    |> Enum.flat_map(fn msg ->
+      if substantive_member_home_message?(msg) do
+        case SalixIM.ConversationQuestion.answer_block(msg["content"]) do
+          %{} = ab ->
+            qid =
+              ab["question_message_id"] ||
+                msg["reply_to_message_id"] ||
+                get_in(msg, ["metadata", "reply_to_message_id"])
+
+            if is_binary(qid) and qid != "" and not MapSet.member?(present_ids, qid),
+              do: [qid],
+              else: []
+
+          _ ->
+            []
+        end
+      else
+        []
+      end
+    end)
+    |> Enum.uniq()
+    |> Enum.take(@missing_question_limit)
+    |> Enum.flat_map(fn qid ->
+      case Conversations.get_group_conversation_message(group_id, home, qid) do
+        {:ok, %{"actor_type" => "agent"} = qmsg} ->
+          if is_map(SalixIM.ConversationQuestion.question_block(qmsg["content"])),
+            do: [qmsg],
+            else: []
+
+        _ ->
+          []
+      end
+    end)
+  end
+
+  def preload_missing_questions(_group_id, _home, _history), do: []
+
+  defp home_mail_interactions(group_id, home, owner_id) do
     case Conversations.get_group_conversation_record(group_id, home) do
-      {:ok, conversation} -> MailInteraction.entries(conversation)
-      _ -> %{}
+      {:ok, conversation} when is_binary(owner_id) and owner_id != "" ->
+        conversation
+        |> MailInteraction.entries()
+        |> Map.filter(fn {_k, v} -> is_map(v) and v["owner_id"] == owner_id end)
+
+      {:ok, _conversation} ->
+        %{}
+
+      _ ->
+        %{}
     end
   end
 
@@ -472,6 +532,7 @@ defmodule CommaWeb.MemberPortrait do
     code_marked? = get_in(item.attention || %{}, ["assessment", "code"]) == true
 
     item.toolkit in ~w(gmail outlook) and
+      item.relationship != "in_your_mail_folder" and
       not CommaWeb.ProactiveTrust.untrusted?(item) and
       not calendar_event?(item) and
       not code_marked?
@@ -1009,9 +1070,22 @@ defmodule CommaWeb.MemberPortrait do
   def feedback_signals(profile, pool_items, mail_interactions, home_messages, now_ms)
       when is_list(pool_items) and is_map(mail_interactions) and is_list(home_messages) and
              is_integer(now_ms) do
+    owner_id =
+      case profile do
+        %RecommendationProfile{user_id: uid} when is_binary(uid) and uid != "" -> uid
+        _ -> nil
+      end
+
+    scoped_interactions =
+      if is_binary(owner_id) do
+        Map.filter(mail_interactions, fn {_k, v} -> is_map(v) and v["owner_id"] == owner_id end)
+      else
+        mail_interactions
+      end
+
     dismissed = dismissed_pool_signals(profile, pool_items)
-    dismissed_cards = dismissed_card_signals(mail_interactions, home_messages)
-    recurring = recurring_interaction_signals(mail_interactions, pool_items, now_ms)
+    dismissed_cards = dismissed_card_signals(owner_id, scoped_interactions, home_messages)
+    recurring = recurring_interaction_signals(scoped_interactions, pool_items, now_ms)
 
     (dismissed ++ dismissed_cards ++ recurring)
     |> Enum.uniq()
@@ -1032,7 +1106,7 @@ defmodule CommaWeb.MemberPortrait do
         "category" => %{
           "type" => "choice",
           "instructions" =>
-            "These automatic notifications from one recurring source/channel were repeatedly left unanswered in Comma Home. Classify whether this recurring bucket is clearly low-value automated/marketing/social noise safe to offer muting into the user's preferences, OR whether it represents legitimate human communication, security/account/billing/financial alerts, travel/medical/school/tax obligations, or production incidents that the user likely handled outside Comma and MUST NEVER be auto-muted.",
+            "These automatic notifications from one recurring source/channel were repeatedly left unanswered in Comma Home. Silence in Comma Home does not by itself mean the source is unwanted—users frequently handle real work directly in GitHub, Slack, or email. Classify as automated_noise ONLY when the samples themselves are unmistakably low-value automated/marketing/social churn safe to offer muting into preferences; otherwise classify as legitimate_or_protected.",
           "criteria" => %{
             "automated_noise" =>
               "Recurring automated bot summaries, green deploy pings, marketing newsletters, retail promotions, bulk ticket-bot churn, or casual social/lunch channels",
@@ -1046,8 +1120,13 @@ defmodule CommaWeb.MemberPortrait do
 
   @doc false
   def filter_feedback_signals_with_jev(signals, ctx) when is_list(signals) and is_map(ctx) do
+    # Router `quiet` overrides reflect post-screening staleness/dedup rather than
+    # user dislike (the user never saw the alert) and must never feed back into
+    # permanent portrait exclusions.
+    signals = Enum.reject(signals, &(&1["signal"] == "router_quiet"))
+
     {needs_jev, explicit} =
-      Enum.split_with(signals, &(&1["signal"] in ~w(ignored_automatic router_quiet)))
+      Enum.split_with(signals, &(&1["signal"] == "ignored_automatic"))
 
     verified =
       needs_jev
@@ -1112,53 +1191,83 @@ defmodule CommaWeb.MemberPortrait do
 
   defp dismissed_pool_signals(_profile, _pool_items), do: []
 
-  defp dismissed_card_signals(mail_interactions, home_messages) do
+  defp dismissed_card_signals(nil, _mail_interactions, _home_messages), do: []
+
+  defp dismissed_card_signals(owner_id, mail_interactions, home_messages)
+       when is_binary(owner_id) and owner_id != "" do
+    persisted =
+      mail_interactions
+      |> Map.values()
+      |> Enum.filter(fn entry ->
+        entry["owner_id"] == owner_id and
+          feedback_eligible_interaction?(entry) and
+          entry["state"] == "handled" and
+          MailInteraction.dismissed_resolution?(entry["resolution"])
+      end)
+      |> Enum.sort_by(&(&1["changed_at"] || 0), :desc)
+      |> Enum.flat_map(&dismissed_card_signal_entry/1)
+
     by_home_id =
       for entry <- Map.values(mail_interactions),
+          entry["owner_id"] == owner_id,
           feedback_eligible_interaction?(entry),
           is_binary(entry["home_message_id"]) and entry["home_message_id"] != "",
           into: %{},
           do: {entry["home_message_id"], entry}
 
-    if map_size(by_home_id) == 0 do
-      []
-    else
-      [nil | home_messages]
-      |> Enum.zip(home_messages)
-      |> Enum.flat_map(fn {prev, msg} ->
-        if substantive_member_home_message?(msg) and dismissed_card_reply?(msg) do
-          target_id =
-            msg["reply_to_message_id"] ||
-              get_in(msg, ["metadata", "reply_to_message_id"]) ||
-              if(is_map(prev) and prev["actor_type"] == "agent", do: prev["id"])
+    from_transcript =
+      if map_size(by_home_id) == 0 do
+        []
+      else
+        question_meta = question_meta_by_msg_id(home_messages)
 
-          case by_home_id[target_id] do
-            %{} = entry ->
-              subject = clean_text(entry["subject"], 120)
+        Enum.flat_map(home_messages, fn msg ->
+          if trusted_owner_home_answer?(msg, owner_id) and
+               dismissed_card_reply?(msg, question_meta) do
+            answer = SalixIM.ConversationQuestion.answer_block(msg["content"])
 
-              if subject != "" and not Regex.match?(@personal_signal_noise_re, subject) do
-                [
-                  %{
-                    "signal" => "dismissed_card",
-                    "subject" => subject,
-                    "channel" => format_feedback_channel(entry["channel"]),
-                    "url" => entry["source_url"]
-                  }
-                  |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
-                ]
-              else
-                []
-              end
+            target_id =
+              (is_map(answer) and answer["question_message_id"]) ||
+                msg["reply_to_message_id"] ||
+                get_in(msg, ["metadata", "reply_to_message_id"])
 
-            _ ->
-              []
+            case by_home_id[target_id] do
+              %{} = entry -> dismissed_card_signal_entry(entry)
+              _ -> []
+            end
+          else
+            []
           end
-        else
-          []
-        end
-      end)
-      |> Enum.uniq_by(&{&1["url"], &1["subject"]})
-      |> Enum.take(4)
+        end)
+      end
+
+    (persisted ++ from_transcript)
+    |> Enum.uniq_by(&{&1["url"], &1["subject"]})
+    |> Enum.take(4)
+  end
+
+  defp trusted_owner_home_answer?(msg, owner_id) do
+    substantive_member_home_message?(msg) and
+      msg["owner_comma_interaction_v1"] == true and
+      is_binary(msg["user_id"]) and msg["user_id"] == owner_id and
+      get_in(msg, ["metadata", "restricted_session"]) != true
+  end
+
+  defp dismissed_card_signal_entry(entry) do
+    subject = clean_text(entry["subject"], 120)
+
+    if subject != "" and not Regex.match?(@personal_signal_noise_re, subject) do
+      [
+        %{
+          "signal" => "dismissed_card",
+          "subject" => subject,
+          "channel" => format_feedback_channel(entry["channel"]),
+          "url" => entry["source_url"]
+        }
+        |> Map.reject(fn {_k, v} -> v in [nil, ""] end)
+      ]
+    else
+      []
     end
   end
 
@@ -1244,10 +1353,13 @@ defmodule CommaWeb.MemberPortrait do
        when is_integer(changed_at) and now_ms - changed_at >= @ignored_automatic_ms do
     assessment = entry["assessment"] || %{}
     has_due? = is_binary(assessment["due"]) and String.trim(assessment["due"]) != ""
-    named_human? = assessment["link"] == "named" or direct_human_channel?(entry["channel"])
+
+    protected_link? =
+      assessment["link"] in ~w(named assigned authored review_requested account) or
+        direct_human_channel?(entry["channel"])
 
     if is_nil(entry["task_id"]) and is_nil(entry["schedule_id"]) and not has_due? and
-         not named_human?,
+         not protected_link?,
        do: "ignored_automatic"
   end
 
@@ -1330,15 +1442,18 @@ defmodule CommaWeb.MemberPortrait do
   # excluded so a false-positive reminder cannot echo into `/memory/semantic/user.md`
   # and reinforce itself on future checks.
   defp member_home_conversation(messages) when is_list(messages) do
+    question_meta = question_meta_by_msg_id(messages)
+
     messages
     |> Enum.filter(&substantive_member_home_message?/1)
     |> Enum.reverse()
     |> Enum.reduce({[], @home_history_bytes}, fn message, {rows, budget} ->
       text = home_message_text(message)
 
-      if text == "" or dismissed_card_reply?(message) or byte_size(text) > budget,
-        do: {rows, budget},
-        else: {[%{"from" => "member", "text" => text} | rows], budget - byte_size(text)}
+      if text == "" or non_substantive_card_reply?(message, question_meta) or
+           byte_size(text) > budget,
+         do: {rows, budget},
+         else: {[%{"from" => "member", "text" => text} | rows], budget - byte_size(text)}
     end)
     |> elem(0)
   end
@@ -1361,17 +1476,78 @@ defmodule CommaWeb.MemberPortrait do
 
   defp home_message_text(_message), do: ""
 
-  defp dismissed_card_reply?(%{"content" => content}) do
+  defp question_meta_by_msg_id(messages) when is_list(messages) do
+    for %{"actor_type" => "agent"} = msg <- messages,
+        msg_id = msg["message_id"] || msg["id"],
+        is_binary(msg_id) and msg_id != "",
+        %{"type" => "question"} = question <-
+          [SalixIM.ConversationQuestion.question_block(msg["content"])],
+        into: %{} do
+      close_ids =
+        for %{"id" => id, "action" => "close"} <- List.wrap(question["choices"]),
+            is_binary(id) and id != "",
+            into: MapSet.new(),
+            do: id
+
+      {msg_id, %{close_ids: close_ids, skip_behavior: question["skip_behavior"] || "decide"}}
+    end
+  end
+
+  defp question_meta_by_msg_id(_messages), do: %{}
+
+  defp non_substantive_card_reply?(%{"content" => content} = message, question_meta) do
+    dismissed_card_reply?(message, question_meta) or
+      content
+      |> List.wrap()
+      |> Enum.any?(fn
+        %{"type" => "question_answer", "skipped" => true} = ab ->
+          blank_optional_text?(ab["other"])
+
+        _ ->
+          false
+      end)
+  end
+
+  defp non_substantive_card_reply?(_message, _question_meta), do: false
+
+  defp blank_optional_text?(nil), do: true
+  defp blank_optional_text?(value) when is_binary(value), do: String.trim(value) == ""
+  defp blank_optional_text?(_value), do: false
+
+  defp dismissed_card_reply?(%{"content" => content} = message, question_meta) do
     content
     |> List.wrap()
     |> Enum.any?(fn
-      %{"type" => "question_answer", "skipped" => true} -> true
-      %{"type" => "question_answer", "action" => "close"} -> true
-      _ -> false
+      %{"type" => "question_answer"} = ab ->
+        other_blank? = blank_optional_text?(ab["other"])
+
+        qid =
+          ab["question_message_id"] ||
+            message["reply_to_message_id"] ||
+            get_in(message, ["metadata", "reply_to_message_id"])
+
+        meta = if is_binary(qid), do: Map.get(question_meta, qid)
+
+        cond do
+          not other_blank? ->
+            false
+
+          ab["skipped"] == true ->
+            is_map(meta) and meta.skip_behavior == "dismiss"
+
+          is_list(ab["choice_ids"]) and ab["choice_ids"] != [] and is_map(meta) ->
+            Enum.all?(ab["choice_ids"], &MapSet.member?(meta.close_ids, &1))
+
+          true ->
+            false
+        end
+
+      _ ->
+        false
     end)
   end
 
-  defp dismissed_card_reply?(_message), do: false
+  defp dismissed_card_reply?(_message, _question_meta), do: false
 
   @doc """
   The entries of a model answer that have a known kind and at least one
@@ -1387,7 +1563,9 @@ defmodule CommaWeb.MemberPortrait do
 
   def build(%{"entries" => entries}, input, today) when is_list(entries) do
     seen = previous_seen_map(input["previous"] || [])
-    corpus = corpus(input)
+    prev_watches = previous_watch_map(input["previous"] || [])
+    evidence_texts = evidence_text_map(input)
+    active_base_corpus = active_corpus(input)
 
     active_allowed =
       MapSet.new(
@@ -1430,7 +1608,6 @@ defmodule CommaWeb.MemberPortrait do
 
     interest_allowed = MapSet.union(active_allowed, passive_allowed)
     guard_allowed = MapSet.union(active_allowed, feedback_allowed)
-    exclusion_corpus = corpus <> "\n" <> feedback_corpus(input)
 
     {:ok,
      Enum.flat_map(entries, fn
@@ -1450,9 +1627,20 @@ defmodule CommaWeb.MemberPortrait do
              _ -> active_allowed
            end
 
-         watch_corpus = if kind == "exclusion", do: exclusion_corpus, else: corpus
-         date = entry_date(evidence, allowed, Map.get(seen, {kind, text}), today)
+         prev_seen = Map.get(seen, {kind, text})
+         date = entry_date(evidence, allowed, prev_seen, today)
          raw_watch = if is_list(entry["watch"]), do: entry["watch"], else: []
+
+         watch_corpus =
+           watch_corpus_for_entry(
+             kind,
+             evidence,
+             allowed,
+             evidence_texts,
+             active_base_corpus,
+             prev_seen != nil,
+             Map.get(prev_watches, {kind, text}, [])
+           )
 
          if text != "" and kind in RecommendationRenderer.portrait_kinds() and date != nil and
               fresh_entry?(kind, date, today),
@@ -1578,39 +1766,173 @@ defmodule CommaWeb.MemberPortrait do
   defp seen_sort_key(date) when is_binary(date), do: date
   defp seen_sort_key(_other), do: "0000-00-00"
 
-  # What the input says, lowercased: a watch target must appear in it, so the
-  # model cannot invent a channel, repository or keyword. Personal signal URLs
-  # (mail hosts / authuser addresses) stay out of corpus.
-  defp corpus(input) do
-    [
-      Enum.flat_map(
-        input["ownMessages"] || [],
-        fn msg ->
-          channel =
-            case {msg["source"], msg["channel"]} do
-              {source, ch} when source in [nil, "slack"] and is_binary(ch) and ch != "" ->
-                "#" <> ch
+  defp previous_watch_map(previous) when is_list(previous) do
+    Enum.reduce(previous, %{}, fn
+      %{"kind" => kind, "text" => text} = entry, acc when is_binary(kind) and is_binary(text) ->
+        watches = List.wrap(entry["watch"]) |> Enum.filter(&is_binary/1)
+        Map.put(acc, {kind, strip_leading_kind_labels(text)}, watches)
 
-              {_, ch} when is_binary(ch) and ch != "" ->
-                ch
+      %{"text" => text} = entry, acc when is_binary(text) ->
+        case extract_kind_and_rest(String.trim_leading(text)) do
+          {kind, rest} ->
+            watches = List.wrap(entry["watch"]) |> Enum.filter(&is_binary/1)
+            Map.put(acc, {kind, strip_leading_kind_labels(rest)}, watches)
 
-              _ ->
-                nil
-            end
-
-          [msg["text"], msg["thread"], channel]
+          nil ->
+            acc
         end
-      ),
+
+      _, acc ->
+        acc
+    end)
+  end
+
+  defp previous_watch_map(_other), do: %{}
+
+  # Maps each allowed evidence reference (permalink, URL, path, or section tag)
+  # to its own lowercased text so `watch:` targets must appear in the exact
+  # evidence cited by that entry rather than anywhere in the global input.
+  defp evidence_text_map(input) do
+    add = fn acc, key, parts ->
+      if is_binary(key) and key != "" do
+        text =
+          parts
+          |> List.flatten()
+          |> Enum.filter(&is_binary/1)
+          |> Enum.join("\n")
+          |> String.downcase()
+
+        Map.update(acc, key, text, &(&1 <> "\n" <> text))
+      else
+        acc
+      end
+    end
+
+    own_msg_parts = fn msg ->
+      channel =
+        case {msg["source"], msg["channel"]} do
+          {source, ch} when source in [nil, "slack"] and is_binary(ch) and ch != "" ->
+            "#" <> ch
+
+          {_, ch} when is_binary(ch) and ch != "" ->
+            ch
+
+          _ ->
+            nil
+        end
+
+      [msg["text"], msg["thread"], channel]
+    end
+
+    feedback_parts = fn entry ->
+      [entry["bucket"], entry["channel"], entry["title"], entry["subject"]] ++
+        List.wrap(entry["samples"])
+    end
+
+    %{}
+    |> then(fn acc ->
+      Enum.reduce(input["ownMessages"] || [], acc, fn msg, map ->
+        add.(map, msg["permalink"], own_msg_parts.(msg))
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["activeChannels"] || [], acc, fn ch, map ->
+        add.(map, ch["channel"], [ch["channel"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["sentMail"] || [], acc, fn m, map ->
+        add.(map, m["url"], [m["subject"], m["snippet"], m["to"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["calendar"] || [], acc, fn c, map ->
+        add.(map, c["url"], [c["title"], c["attendees"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["ownWork"] || [], acc, fn w, map ->
+        add.(map, w["url"], [w["title"], w["url"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["memory"] || [], acc, fn m, map ->
+        add.(map, m["path"], [m["path"], m["text"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["personalSignals"] || [], acc, fn p, map ->
+        add.(map, p["url"], [p["title"], p["excerpt"]])
+      end)
+    end)
+    |> then(fn acc ->
+      Enum.reduce(input["feedbackSignals"] || [], acc, fn f, map ->
+        add.(map, f["url"], feedback_parts.(f))
+      end)
+    end)
+    |> then(
+      &add.(
+        &1,
+        "activeChannels",
+        Enum.map(input["activeChannels"] || [], fn c -> c["channel"] end)
+      )
+    )
+    |> then(&add.(&1, "home", Enum.map(input["conversation"] || [], fn m -> m["text"] end)))
+    |> then(&add.(&1, "facts", input["facts"] || []))
+    |> then(
+      &add.(
+        &1,
+        "memory",
+        Enum.flat_map(input["memory"] || [], fn m -> [m["path"], m["text"]] end)
+      )
+    )
+    |> then(
+      &add.(&1, "tasks", Enum.flat_map(input["tasks"] || [], fn t -> [t["title"], t["note"]] end))
+    )
+    |> then(
+      &add.(
+        &1,
+        "sentMail",
+        Enum.flat_map(input["sentMail"] || [], fn m -> [m["subject"], m["snippet"], m["to"]] end)
+      )
+    )
+    |> then(
+      &add.(
+        &1,
+        "calendar",
+        Enum.flat_map(input["calendar"] || [], fn c -> [c["title"], c["attendees"]] end)
+      )
+    )
+    |> then(
+      &add.(
+        &1,
+        "personalSignals",
+        Enum.flat_map(input["personalSignals"] || [], fn p -> [p["title"], p["excerpt"]] end)
+      )
+    )
+    |> then(
+      &add.(
+        &1,
+        "feedbackSignals",
+        Enum.flat_map(input["feedbackSignals"] || [], feedback_parts)
+      )
+    )
+  end
+
+  # First-party active corpus (excludes passive `personalSignals`,
+  # `feedbackSignals`, and unrelated `previous` watches) used for active work
+  # entries (`duty`, `ongoing`, `place`, `alias`).
+  defp active_corpus(input) do
+    [
+      Enum.flat_map(input["ownMessages"] || [], &own_message_parts/1),
       Enum.map(input["activeChannels"] || [], & &1["channel"]),
       Enum.flat_map(input["sentMail"] || [], &[&1["subject"], &1["snippet"], &1["to"]]),
       Enum.flat_map(input["calendar"] || [], &[&1["title"], &1["attendees"]]),
       Enum.flat_map(input["ownWork"] || [], &[&1["title"], &1["url"]]),
-      Enum.flat_map(input["personalSignals"] || [], &[&1["title"], &1["excerpt"]]),
       Enum.flat_map(input["memory"] || [], &[&1["path"], &1["text"]]),
       Enum.flat_map(input["tasks"] || [], &[&1["title"], &1["note"]]),
       Enum.map(input["conversation"] || [], & &1["text"]),
-      input["facts"] || [],
-      Enum.flat_map(input["previous"] || [], &(&1["watch"] || []))
+      input["facts"] || []
     ]
     |> List.flatten()
     |> Enum.filter(&is_binary/1)
@@ -1618,15 +1940,57 @@ defmodule CommaWeb.MemberPortrait do
     |> String.downcase()
   end
 
-  defp feedback_corpus(input) do
-    (input["feedbackSignals"] || [])
-    |> Enum.flat_map(fn entry ->
-      [entry["bucket"], entry["channel"], entry["title"], entry["subject"]] ++
-        List.wrap(entry["samples"])
-    end)
-    |> Enum.filter(&is_binary/1)
-    |> Enum.join("\n")
-    |> String.downcase()
+  defp own_message_parts(msg) do
+    channel =
+      case {msg["source"], msg["channel"]} do
+        {source, ch} when source in [nil, "slack"] and is_binary(ch) and ch != "" ->
+          "#" <> ch
+
+        {_, ch} when is_binary(ch) and ch != "" ->
+          ch
+
+        _ ->
+          nil
+      end
+
+    [msg["text"], msg["thread"], channel]
+  end
+
+  # Guard and passive entries (`exclusion`, `preference`, `interest`) bind
+  # `watch:` strictly to the exact evidence cited by that entry (plus its own
+  # matched `previous` watches) so a feedback/newsletter entry can never hijack
+  # uncited work channels or repositories. Active work entries bind to active
+  # first-party evidence (never `personalSignals`, `feedbackSignals`, or other
+  # entries' `previous` watches).
+  defp watch_corpus_for_entry(
+         kind,
+         evidence,
+         allowed,
+         evidence_texts,
+         active_base_corpus,
+         matched_previous?,
+         prev_watches
+       ) do
+    prev_parts =
+      if matched_previous? and "previous" in evidence do
+        Enum.map(prev_watches, &String.downcase/1)
+      else
+        []
+      end
+
+    if kind in ~w(exclusion preference interest) do
+      cited_parts =
+        for ref <- evidence,
+            is_binary(ref),
+            MapSet.member?(allowed, ref),
+            text = Map.get(evidence_texts, ref),
+            is_binary(text),
+            do: text
+
+      Enum.join(cited_parts ++ prev_parts, "\n")
+    else
+      Enum.join([active_base_corpus | prev_parts], "\n")
+    end
   end
 
   @generic_terms MapSet.new(~w(

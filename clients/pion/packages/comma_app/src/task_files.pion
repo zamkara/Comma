@@ -186,7 +186,7 @@ pub fn task_file_row_node(parent : view::View, f : Frame, thread : String, task 
     let hold = signals::ref_new(row)
     let _ = row.box(fn(p : view::View) -> Unit {
       let _ = p.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-      hold.v = panel_pill(p, fn(g : view::View) { let _ = file_type_icon_node(g, fl.name, mime=fl.mime, size=comma_tokens::space_2xl) }, fn() { fl.name }, press=fn() { m.open_task_row(fl) }, label=msg("task_panel_file_open", args=[("name", fl.name)]), trail=if fl.size > 0L { comma_app_state::size_label(fl.size) } else { "" })
+      hold.v = panel_pill(p, fn(g : view::View) { let _ = file_type_icon_node(g, fl.name, mime=fl.mime, size=comma_tokens::space_2xl) }, fn() { fl.name }, press=fn() { m.open_task_row(fl) }, label=msg("task_panel_file_open", args=[("name", fl.name)]), trail=if fl.size > 0L { comma_app_state::attachment_size_label(fl.size) } else { "" })
     })
     let cm = file_row_hangs(hold.v, f, thread, task, fl)
     let _ = row.box(fn(slot : view::View) -> Unit {
@@ -764,9 +764,11 @@ pub fn task_files_section(p : view::View, f : Frame, id : String) -> Unit {
           panel_heading(h, fn() { msg("task_panel_files") })
           return
         }
-        // (`.comma-task-panel-files-toggle`: `rounded-full py-xxs pl-xs pr-xxs`, its 20 chevron up while open)
+        // (`.comma-task-panel-files-toggle`: `rounded-full py-xxs pl-xs pr-xxs`, its 20 chevron up while open;
+        // `[data-hovered]` and `[data-pressed]` bg-quaternary-hover)
         let b = plain_button(h, fn() { msg("task_panel_files") }, fn() { comma_ui::cause(fn() { open.set(!signals::untracked(fn() { open.get() })) }) }, fn(b : view::View) {
           let _ = b.row(view::Live::Is(true)).lines_up(view::Live::Is(Some(view::Along::Middle))).gap(view::Live::Is(comma_tokens::space_xs)).margin(view::Live::Is((-comma_tokens::space_xs, -comma_tokens::space_xxs, 0.0, -comma_tokens::space_xxs))).padding(view::Live::Is((comma_tokens::space_xs, comma_tokens::space_xxs, comma_tokens::space_xxs, comma_tokens::space_xxs))).radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if comma_ui::lit(b, fn() { true }) { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
+          let _ = b.radius(view::Live::Is(comma_tokens::radius_full)).ground(view::Live::By(fn() { if comma_ui::lit(b, fn() { true }) { comma_ui::colors().bg_quaternary_hover } else { 0L } }))
           panel_heading(b, fn() { msg("task_panel_files") })
           let way = comma_ui::eased_by(b, fn() { open.get() }, comma_tokens::ms_disclosure_turn, comma_tokens::ease_smooth_out)
           let _ = b.box(fn(g : view::View) -> Unit {

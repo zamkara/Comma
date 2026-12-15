@@ -182,10 +182,6 @@
   color: var(--color-text-disabled);
   cursor: default;
 }
-.comma-recorder-control[data-pressed="true"]:not(:disabled),
-.comma-meeting-recorder button:active:not(:disabled) {
-  transform: scale(var(--motion-scale-pressed));
-}
 .comma-meeting-recorder button {
   transform-origin: center;
   transition:
@@ -198,8 +194,8 @@
 }
 .comma-recorder-close {
   width: var(--spacing-3xl);
-  height: var(--spacing-4xl);
-  border-radius: var(--radius-md);
+  height: var(--spacing-3xl);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--color-fg-quaternary);
 }

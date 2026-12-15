@@ -9,6 +9,7 @@ import "comma_ui"
 import "headless"
 import "paint"
 import "signals"
+import "text"
 import "view"
 
 #derive(Eq)
@@ -94,6 +95,8 @@ pub struct ProactivePreviewWindowModel {
   local_run : signals::Signal[ProactivePreviewLocalRunModel]
   selected_target : signals::Signal[ProactiveTaskTarget]
   local_panel_open : signals::Signal[Bool]
+  // (each opening or closing of the local panel: what was asked in one never reaches the next)
+  local_panel_gen : signals::Signal[Int]
   picked_runtime : signals::Signal[String]
   picked_dir : signals::Signal[String]
   action_error : signals::Signal[String]
@@ -109,7 +112,9 @@ pub struct ProactivePreviewWindowCallbacks {
   on_undo_discard : () -> Unit
   on_retry : () -> Unit
   on_pick_directory : () -> Option[String]
-  on_convert_to_task : (ProactiveTaskTarget, String) -> Unit
+  // (the target, its folder, and whether the person confirmed it in the local panel: only the remembered tool and
+  // folder run without that)
+  on_convert_to_task : (ProactiveTaskTarget, String, Bool) -> Unit
 }
 
 pub fn ProactivePreviewWindowCallbacks::noop() -> ProactivePreviewWindowCallbacks {
@@ -120,8 +125,24 @@ pub fn ProactivePreviewWindowCallbacks::noop() -> ProactivePreviewWindowCallback
     on_undo_discard: fn() { () },
     on_retry: fn() { () },
     on_pick_directory: fn() { None },
-    on_convert_to_task: fn(_t : ProactiveTaskTarget, _dir : String) { () },
+    on_convert_to_task: fn(_t : ProactiveTaskTarget, _dir : String, _c : Bool) { () },
   }
+}
+
+///|
+/// Opens or closes the local panel; each change is a new panel (`local_panel_gen`).
+pub fn ProactivePreviewWindowModel::set_local_panel_open(self : ProactivePreviewWindowModel, open : Bool) -> Unit {
+  if self.local_panel_open.untracked() != open {
+    self.local_panel_gen.set(self.local_panel_gen.untracked() + 1)
+    self.local_panel_open.set(open)
+  }
+}
+
+// (the tools offered, as one key)
+fn preview_runtimes_key(lr : ProactivePreviewLocalRunModel) -> String {
+  let sb = StringBuilder::new()
+  for o in lr.runtimes { sb.write_string(o.runtime + ",") }
+  sb.to_string()
 }
 
 pub fn ProactivePreviewWindowModel::new(
@@ -150,6 +171,7 @@ pub fn ProactivePreviewWindowModel::new(
     local_run: signals::signal(local_run),
     selected_target: signals::signal(default_target),
     local_panel_open: signals::signal(false),
+    local_panel_gen: signals::signal(0),
     picked_runtime: signals::signal(default_runtime),
     picked_dir: signals::signal(local_run.remembered_dir),
     action_error: signals::signal(""),
@@ -401,7 +423,8 @@ fn render_local_run_panel(
   cb : ProactivePreviewWindowCallbacks,
 ) -> Unit {
   let _ = parent.box(fn(card : view::View) -> Unit {
-    let _ = card.fills_across(view::Live::Is(true))
+    // (no narrower width of its own: the standard dialog width, `w-dialog-default`, #7611)
+    let _ = card.fills_across(view::Live::Is(true)).max_width(view::Live::Is(Some(comma_tokens::dialog_width_default)), within=true)
       .padding(view::Live::Is((comma_tokens::space_xl, comma_tokens::space_lg, comma_tokens::space_xl, comma_tokens::space_lg)))
       .gap(view::Live::Is(comma_tokens::space_md))
     comma_ui::face(
@@ -435,13 +458,15 @@ fn render_local_run_panel(
     } else {
       // Tool selector row
       let _ = card.box(fn(tsec : view::View) -> Unit {
-        let _ = tsec.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_xs))
+        // (the tool's visible label as the folder's: Dropdown `label`, Label `text-sm font-medium text-secondary`,
+        // `gap-1.5`)
+        let _ = tsec.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
         let _ = comma_ui::text_node(
           tsec,
           fn() { msg("ui_local_cli_consent_tool") },
-          role=comma_tokens::type_scale_text_xs,
+          role=comma_tokens::type_scale_text_sm,
           weight=comma_tokens::weight_medium,
-          ink=fn() { comma_ui::colors().text_tertiary },
+          ink=fn() { comma_ui::colors().text_secondary },
           one_line=true,
         )
         let _ = tsec.box(fn(tools_row : view::View) -> Unit {
@@ -457,8 +482,8 @@ fn render_local_run_panel(
               tools_row,
               fn() { label_text },
               fn(_v : view::View) {
+                // (picked in the panel only: the target moves once the person confirms)
                 model.picked_runtime.set(rt)
-                model.selected_target.set(ProactiveTaskTarget::Station(rt))
                 model.local_error.set("")
               },
               fn(btn : view::View, _b : headless::Button) -> Unit {
@@ -501,64 +526,82 @@ fn render_local_run_panel(
           }
         })
       })
-      // Target directory row
-      let _ = card.box(fn(dir_row : view::View) -> Unit {
-        let _ = dir_row.fills_across(view::Live::Is(true))
-          .row(view::Live::Is(true))
-          .lines_up(view::Live::Is(Some(view::Along::Middle)))
-          .gap(view::Live::Is(comma_tokens::space_md))
-          .padding(view::Live::Is((comma_tokens::space_md, comma_tokens::space_sm, comma_tokens::space_md, comma_tokens::space_sm)))
-        comma_ui::face(
-          dir_row,
-          fn() { comma_tokens::radius_md },
-          fn() { comma_ui::colors().bg_primary },
-          edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
-        )
+      // The folder field (LocalCliConsentDialog.css `__field`, #7611): its visible label (text-sm font-medium
+      // text-secondary, `gap-sm`), then the folder in a 36px bordered box (`__path-box`: height text-sm line + md*2,
+      // `px-lg gap-md`, border-primary, `radius-md`, bg-primary, shadow-xs) with its 16 FolderIcon (fg-tertiary;
+      // fg-quaternary while none is chosen) and the path (mono text-xs; none: text-sm text-quaternary), and the
+      // secondary-gray sm picker beside it (`gap-md`)
+      let _ = card.box(fn(field : view::View) -> Unit {
+        let _ = field.fills_across(view::Live::Is(true)).gap(view::Live::Is(comma_tokens::space_sm))
+          .says(view::Live::Is(Some(view::said(view::Role::Group, label=msg("ui_local_cli_consent_folder")))))
         let _ = comma_ui::text_node(
-          dir_row,
+          field,
           fn() { msg("ui_local_cli_consent_folder") },
-          role=comma_tokens::type_scale_text_xs,
+          role=comma_tokens::type_scale_text_sm,
           weight=comma_tokens::weight_medium,
-          ink=fn() { comma_ui::colors().text_tertiary },
+          ink=fn() { comma_ui::colors().text_secondary },
           one_line=true,
-        ).shrink(view::Live::Is(0.0))
-        let _ = comma_ui::text_node(
-          dir_row,
-          fn() {
-            let p = model.picked_dir.get().trim().to_string()
-            if p == "" { msg("ui_local_cli_consent_no_folder") } else { proactive_short_folder(p) }
-          },
-          role=comma_tokens::type_scale_text_xs,
-          ink=fn() {
-            if model.picked_dir.get().trim().to_string() == "" {
-              comma_ui::colors().text_quaternary
-            } else {
-              comma_ui::colors().text_primary
-            }
-          },
-          one_line=true,
-        ).grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
-        let _ = comma_ui::button_node(
-          dir_row,
-          fn() {
-            if model.picked_dir.get().trim().to_string() == "" {
-              msg("ui_local_cli_consent_choose_folder")
-            } else {
-              msg("ui_local_cli_consent_change_folder")
-            }
-          },
-          fn() {
-            match (cb.on_pick_directory)() {
-              Some(dir) => {
-                model.picked_dir.set(dir)
-                model.local_error.set("")
-              }
-              None => ()
-            }
-          },
-          hierarchy=comma_ui::Hierarchy::LinkGray,
-          size=comma_ui::Size::Xs,
         )
+        let empty = fn() { model.picked_dir.get().trim().to_string() == "" }
+        let _ = field.box(fn(dir_row : view::View) -> Unit {
+          let _ = dir_row.fills_across(view::Live::Is(true))
+            .row(view::Live::Is(true))
+            .lines_up(view::Live::Is(Some(view::Along::Middle)))
+            .gap(view::Live::Is(comma_tokens::space_md))
+          let _ = dir_row.box(fn(path_box : view::View) -> Unit {
+            let _ = path_box.row(view::Live::Is(true))
+              .lines_up(view::Live::Is(Some(view::Along::Middle)))
+              .gap(view::Live::Is(comma_tokens::space_md))
+              .grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              .height(view::Live::Is(Some(comma_tokens::type_scale_text_sm.line + comma_tokens::space_md * 2.0)))
+              .padding(view::Live::Is((comma_tokens::space_lg, 0.0, comma_tokens::space_lg, 0.0)))
+            comma_ui::face(
+              path_box,
+              fn() { comma_tokens::radius_md },
+              fn() { comma_ui::colors().bg_primary },
+              edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) },
+              shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) },
+            )
+            let _ = comma_ui::icon_node(path_box, ic("FolderIcon"), comma_tokens::space_xl, fn() {
+              let c = comma_ui::colors()
+              if empty() { c.fg_quaternary } else { c.fg_tertiary }
+            })
+            let _ = path_box.box(fn(w : view::View) -> Unit {
+              let _ = w.grow(view::Live::Is(1.0)).shrink(view::Live::Is(1.0)).min_width(view::Live::Is(Some(0.0)))
+              w.switch_by(empty, fn(t : view::View, none : Bool) -> Unit {
+                if none {
+                  let _ = comma_ui::text_node(t, fn() { msg("ui_local_cli_consent_no_folder") }, role=comma_tokens::type_scale_text_sm, ink=fn() { comma_ui::colors().text_quaternary }, one_line=true)
+                } else {
+                  let _ = t.box(fn(x : view::View) -> Unit {
+                    let look = comma_ui::words_in(comma_ui::with_line(comma_tokens::type_scale_text_xs, comma_tokens::type_scale_text_sm.line), max_lines=1)
+                    let _ = x.words_runs(view::Live::By(fn() { [text::Run::{ ..text::plain(proactive_short_folder(model.picked_dir.get().trim().to_string())), mono: true }] }), look~).ink(view::Live::By(fn() { comma_ui::colors().text_primary }))
+                  })
+                }
+              })
+            })
+          })
+          let _ = comma_ui::button_node(
+            dir_row,
+            fn() {
+              if empty() {
+                msg("ui_local_cli_consent_choose_folder")
+              } else {
+                msg("ui_local_cli_consent_change_folder")
+              }
+            },
+            fn() {
+              match (cb.on_pick_directory)() {
+                Some(dir) => {
+                  model.picked_dir.set(dir)
+                  model.local_error.set("")
+                }
+                None => ()
+              }
+            },
+            hierarchy=comma_ui::Hierarchy::SecondaryGray,
+            size=comma_ui::Size::Sm,
+          )
+        })
       })
       // Account / scope note
       let _ = comma_ui::text_node(
@@ -596,7 +639,12 @@ fn render_local_run_panel(
         let _ = comma_ui::button_node(
           acts,
           fn() { msg("ui_local_cli_consent_cancel") },
-          fn() { model.local_panel_open.set(false) },
+          fn() {
+            // (called off: the panel's tool back to the target's)
+            if model.selected_target.untracked() is ProactiveTaskTarget::Station(r) { model.picked_runtime.set(r) }
+            model.picked_dir.set(model.local_run.untracked().remembered_dir)
+            model.set_local_panel_open(false)
+          },
           hierarchy=comma_ui::Hierarchy::SecondaryGray,
           size=comma_ui::Size::Xs,
         )
@@ -608,8 +656,8 @@ fn render_local_run_panel(
             if dir != "" {
               let rt = model.picked_runtime.get()
               model.selected_target.set(ProactiveTaskTarget::Station(rt))
-              model.local_panel_open.set(false)
-              (cb.on_convert_to_task)(ProactiveTaskTarget::Station(rt), dir)
+              model.set_local_panel_open(false)
+              (cb.on_convert_to_task)(ProactiveTaskTarget::Station(rt), dir, true)
             }
           },
           hierarchy=comma_ui::Hierarchy::Primary,
@@ -671,7 +719,8 @@ pub fn proactivity_preview_window_node(
         }
         st_tag + "|" + kind_tag + "|" + (if panel_open { "1" } else { "0" }) + "|" +
           target_tag + "|" + undo_tag + "|" + err + "|" + lerr + "|" + busy + "|" +
-          lr.runtimes.length().to_string()
+          // (the tools offered themselves, not their count: [A, B] then [A, C] draws again)
+          preview_runtimes_key(lr)
       },
       fn(host : view::View, _key : String) -> Unit {
         let _ = host.fill()
@@ -1071,7 +1120,7 @@ pub fn proactivity_preview_window_node(
                       row,
                       fn() { proactive_target_label(model.selected_target.get()) },
                       fn() {
-                        model.local_panel_open.set(!model.local_panel_open.get())
+                        model.set_local_panel_open(!model.local_panel_open.get())
                       },
                       hierarchy=comma_ui::Hierarchy::TertiaryGray,
                       size=comma_ui::Size::Sm,
@@ -1091,13 +1140,15 @@ pub fn proactivity_preview_window_node(
                     fn() {
                       let target = model.selected_target.get()
                       match target {
-                        ProactiveTaskTarget::Sandbox => (cb.on_convert_to_task)(ProactiveTaskTarget::Sandbox, "")
-                        ProactiveTaskTarget::Station(_) => {
+                        ProactiveTaskTarget::Sandbox => (cb.on_convert_to_task)(ProactiveTaskTarget::Sandbox, "", false)
+                        ProactiveTaskTarget::Station(rt) => {
+                          // (only the remembered tool and folder run at once; any other opens the panel to confirm)
                           let dir = model.picked_dir.get().trim().to_string()
-                          if dir == "" {
-                            model.local_panel_open.set(true)
+                          let here = model.local_run.untracked()
+                          if dir == "" || here.remembered_runtime != Some(rt) || here.remembered_dir != dir {
+                            model.set_local_panel_open(true)
                           } else {
-                            (cb.on_convert_to_task)(target, dir)
+                            (cb.on_convert_to_task)(target, dir, false)
                           }
                         }
                       }

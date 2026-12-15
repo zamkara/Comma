@@ -768,7 +768,7 @@ enum VoiceHostEv {
   Levels(Int, Double, Double)
   Stats(Int, comma_protocol::VoiceCallAudioStats)
   Devices(Int, ImmArray[String], ImmArray[String])
-  MediaFailed(Int, String)
+  MediaFailed(Int, Int, String)
   SpeakerError(Int)
 }
 
@@ -908,7 +908,7 @@ fn VoiceAudioCore::start_session(self : VoiceAudioCore, w : World, s : Scope, me
   let muted_ref = session_muted
   let ev_q = self.events
   spawn(s, fn() -> Unit {
-    run_voice_capture(w, sess_gen, init_mic, stop_flag, muted_ref, mic_sw, media, ev_q)
+    run_voice_capture(w, sess_gen, call_gen, init_mic, stop_flag, muted_ref, mic_sw, media, ev_q)
   })
   spawn(s, fn() -> Unit {
     run_voice_playout(w, sess_gen, init_spk, stop_flag, out_q, media, ev_q)
@@ -1129,14 +1129,18 @@ pub fn VoiceCallHost::poll(self : VoiceCallHost) -> Unit {
           ),
         )
       }
-      VoiceHostEv::MediaFailed(gen, code) => {
-        if gen != cur_gen {
+      VoiceHostEv::MediaFailed(gen, call_gen, code) => {
+        if gen != self.core.active_gen.load() {
+          return
+        }
+        let cur_call = self.bridge.ports.core.voice_call()
+        if cur_call.phase == comma_core::VoiceCallPhase::Idle || cur_call.text_only || cur_call.call_gen != call_gen {
           return
         }
         let msg_text = if code == "mic_denied" {
-          comma_app::en_zh("Microphone permission denied", "麦克风权限被拒绝")
+          comma_app::msg("voice_call_microphone_denied")
         } else {
-          comma_app::en_zh("No microphone available", "未检测到可用麦克风")
+          comma_app::msg("voice_call_no_microphone")
         }
         let _ = self.bridge.model.dispatch(
           comma_app_state::AppAction::More(
@@ -1145,13 +1149,13 @@ pub fn VoiceCallHost::poll(self : VoiceCallHost) -> Unit {
             ),
           ),
         )
-        (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::MediaFailed(code)))
+        (self.bridge.ports.dispatch)(comma_core::CoreCmd::VoiceCall(comma_core::VoiceCallCmd::MediaFailed(call_gen, code)))
       }
       VoiceHostEv::SpeakerError(gen) => {
         if gen != cur_gen {
           return
         }
-        let msg_text = comma_app::en_zh("Speaker output unavailable", "扬声器输出不可用")
+        let msg_text = comma_app::msg("voice_call_speaker_unavailable")
         let _ = self.bridge.model.dispatch(
           comma_app_state::AppAction::More(
             comma_app_state::MoreAct::DesktopCall(
@@ -1167,6 +1171,7 @@ pub fn VoiceCallHost::poll(self : VoiceCallHost) -> Unit {
 fn run_voice_capture(
   w : World,
   gen : Int,
+  call_gen : Int,
   initial_dev : String,
   stop_flag : AtomicInt,
   muted_flag : AtomicInt,
@@ -1190,7 +1195,7 @@ fn run_voice_capture(
     send_pcm: fn(frame : Bytes) -> Bool { media.send_pcm(frame) },
     notify: fn() -> Unit { ui::wake_now() },
   }
-  run_voice_capture_with_ops(gen, initial_dev, stop_flag, muted_flag, mic_sw, events, ops)
+  run_voice_capture_with_ops(gen, call_gen, initial_dev, stop_flag, muted_flag, mic_sw, events, ops)
 }
 
 struct VoiceMicOps {
@@ -1207,6 +1212,7 @@ struct VoiceMicOps {
 
 fn run_voice_capture_with_ops(
   gen : Int,
+  call_gen : Int,
   initial_dev : String,
   stop_flag : AtomicInt,
   muted_flag : AtomicInt,
@@ -1219,7 +1225,7 @@ fn run_voice_capture_with_ops(
   }
   if (ops.audio_none)() {
     if stop_flag.load() == 0 && !(ops.is_revoked)() {
-      events.emit(VoiceHostEv::MediaFailed(gen, "mic_unavailable"))
+      events.emit(VoiceHostEv::MediaFailed(gen, call_gen, "mic_unavailable"))
       (ops.notify)()
     }
     return
@@ -1229,7 +1235,7 @@ fn run_voice_capture_with_ops(
   if h < 0 {
     if stop_flag.load() == 0 && !(ops.is_revoked)() {
       let code = if h == -2 { "mic_denied" } else { "mic_unavailable" }
-      events.emit(VoiceHostEv::MediaFailed(gen, code))
+      events.emit(VoiceHostEv::MediaFailed(gen, call_gen, code))
       (ops.notify)()
     }
     return
@@ -1267,7 +1273,7 @@ fn run_voice_capture_with_ops(
           }
           if h < 0 {
             if stop_flag.load() == 0 && !(ops.is_revoked)() {
-              events.emit(VoiceHostEv::MediaFailed(gen, "mic_unavailable"))
+              events.emit(VoiceHostEv::MediaFailed(gen, call_gen, "mic_unavailable"))
               (ops.notify)()
             }
             break
@@ -1294,7 +1300,7 @@ fn run_voice_capture_with_ops(
       break
     }
     if got < 0 {
-      events.emit(VoiceHostEv::MediaFailed(gen, "mic_unavailable"))
+      events.emit(VoiceHostEv::MediaFailed(gen, call_gen, "mic_unavailable"))
       (ops.notify)()
       break
     }
@@ -1889,6 +1895,7 @@ test "voice capture mic switch aborts cleanly on hangup without fallback open/re
   let ev1 : ui::EventQueue[VoiceHostEv] = ui::EventQueue::new()
   run_voice_capture_with_ops(
     1,
+    1,
     "original",
     stop1,
     AtomicInt::new(0),
@@ -1937,6 +1944,7 @@ test "voice capture mic switch aborts cleanly on hangup without fallback open/re
   sw2.emit("second")
   run_voice_capture_with_ops(
     2,
+    2,
     "original",
     stop2,
     AtomicInt::new(0),
@@ -1974,6 +1982,7 @@ test "voice capture mic switch aborts cleanly on hangup without fallback open/re
   let sw3 : ui::EventQueue[String] = ui::EventQueue::new()
   sw3.emit("broken-mic")
   run_voice_capture_with_ops(
+    3,
     3,
     "original",
     stop3,
@@ -2028,7 +2037,7 @@ test "voice call 2x light and dark offscreen screenshots when COMMA_VOICE_SHOTS_
   let make_model = fn(expanded : Bool) -> comma_app_state::AppModel {
     let m = comma_app_state::AppModel::new(route=comma_app_state::Route::Home, w=1280.0, h=820.0)
     let _ = m.dispatch(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::WorkspacesLoaded([
-      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "personal", org_name: "", icon_hash: "", status: "", org_status: None },
+      comma_app_state::WorkspaceRef::{ id: "ws-personal", name: "Personal", kind: "standard", org_name: "", icon_hash: "", status: "", org_status: None },
       comma_app_state::WorkspaceRef::{ id: "ws-team", name: "Acme", kind: "team", org_name: "Acme", icon_hash: "", status: "", org_status: None },
     ], "ws-personal")))
     let _ = m.dispatch(comma_app_state::AppAction::More(comma_app_state::MoreAct::DesktopCall(

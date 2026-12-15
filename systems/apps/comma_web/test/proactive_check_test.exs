@@ -2223,20 +2223,6 @@ defmodule CommaWeb.ProactiveCheckTest do
     assert Enum.any?(lines, &(&1 =~ "Promised to send API docs"))
   end
 
-  test "time-gated deferrals (quiet_hours, in_meeting) preserve rechecks while budget deferrals increment" do
-    fresh = %{"record" => %MemberSourceItem{attention: %{}}}
-    prior2 = %{"record" => %MemberSourceItem{attention: %{"rechecks" => 2}}}
-
-    assert ProactiveCheck.next_rechecks(fresh, "quiet_hours") == 0
-    assert ProactiveCheck.next_rechecks(fresh, "in_meeting") == 0
-    assert ProactiveCheck.next_rechecks(prior2, "quiet_hours") == 2
-    assert ProactiveCheck.next_rechecks(prior2, "in_meeting") == 2
-
-    assert ProactiveCheck.next_rechecks(fresh, "notification_budget") == 1
-    assert ProactiveCheck.next_rechecks(prior2, "handoff_budget") == 3
-    assert ProactiveCheck.next_rechecks(prior2, "budgets") == 3
-  end
-
   test "signal decisions cannot bypass started-calendar, routine-calendar-reminder, or named Slack bystander vetoes" do
     now_in_progress = ~U[2026-12-01 08:19:52Z]
 
@@ -2328,29 +2314,27 @@ defmodule CommaWeb.ProactiveCheckTest do
              )
   end
 
-  test "retry and failure attention transitions preserve failure backoff, isolation, and recheck counters" do
-    after_defer = %{"outcome" => "deferred", "rechecks" => 3, "next_at" => 10_000, "at" => 1_000}
+  test "retry and failure attention transitions preserve failure backoff and isolation" do
+    after_defer = %{"outcome" => "deferred", "rechecks" => 4, "next_at" => 10_000, "at" => 1_000}
 
-    # A timeout/failure preserves prior rechecks count.
+    # A timeout/failure counts failures without carrying legacy rechecks counters.
     after_fail = ProactiveCheck.next_failure_attention(after_defer, :model_timed_out, true, 2_000)
     assert after_fail["failures"] == 1
-    assert after_fail["rechecks"] == 3
+    refute Map.has_key?(after_fail, "rechecks")
 
-    # A second failure marks isolated and keeps rechecks.
+    # A second failure marks isolated.
     after_fail2 =
       ProactiveCheck.next_failure_attention(after_fail, :model_timed_out, true, 3_000)
 
     assert after_fail2["failures"] == 2
     assert after_fail2["isolated"] == true
-    assert after_fail2["rechecks"] == 3
 
-    # An :unclear / invalid-decision retry MUST NOT wipe failures, isolated, or rechecks.
+    # An :unclear / invalid-decision retry MUST NOT wipe failures or isolated.
     after_retry = ProactiveCheck.next_retry_attention(after_fail2, 4_000)
     assert after_retry["outcome"] == "retry"
     assert after_retry["attempts"] == 1
     assert after_retry["failures"] == 2
     assert after_retry["isolated"] == true
-    assert after_retry["rechecks"] == 3
   end
 
   test "batch never starves fresh arrivals when an overdue retry is ready" do

@@ -86,12 +86,6 @@ defmodule Salix.App do
     SystemsRuntime.put_env(:salix_agent, :calendar_mod, Salix.Bindings.AgentCalendar)
     SystemsRuntime.put_env(:salix_agent, :meeting_mod, Salix.Bindings.AgentMeeting)
 
-    SystemsRuntime.put_env(
-      :salix_agent,
-      :meeting_activation_provenance_mod,
-      Salix.Bindings.MeetingActivationProvenance
-    )
-
     SystemsRuntime.put_env(:salix_agent, :im_provider_mod, Salix.Bindings.AgentIMProvider)
     SystemsRuntime.put_env(:salix_agent, :visible_reply_mod, Salix.Bindings.AgentVisibleReply)
     SystemsRuntime.put_env(:salix_agent, :mcp_provider_mod, SalixMCP.Provider)
@@ -123,12 +117,6 @@ defmodule Salix.App do
     SystemsRuntime.put_env(:salix_im, :task_stations_mod, SalixWeb.StationTasks)
     SystemsRuntime.put_env(:salix_im, :station_hosted_tasks_mod, SalixWeb.StationHostedTasks)
 
-    SystemsRuntime.put_env(
-      :salix_im,
-      :triage_delegation_mod,
-      :"Elixir.BridgeForTeams.TriageDelegation"
-    )
-
     # Bound before the Triage workers start: until the BFT Repo runs, the
     # answer is an error and Triage retries instead of publishing.
     SystemsRuntime.put_env(:salix_im, :cmft_voice_mod, :"Elixir.BridgeForTeams.TriageDelegation")
@@ -149,12 +137,6 @@ defmodule Salix.App do
       :salix_agent,
       :meeting_settings_mod,
       :"Elixir.BridgeForTeams.MeetingDestination"
-    )
-
-    SystemsRuntime.put_env(
-      :salix_im,
-      :triage_follow_up_thread_reader_mod,
-      Salix.Bindings.TriageFollowUpThreadReader
     )
 
     SystemsRuntime.put_env(:salix_env, :group_directory_mod, Salix.Bindings.EnvGroupDirectory)

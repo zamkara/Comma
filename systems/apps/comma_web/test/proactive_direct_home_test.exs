@@ -1,0 +1,4292 @@
+defmodule CommaWeb.ProactiveDirectHomeTest do
+  use SystemsClock.Case, async: false
+  use SalixAgent.TestSupport.Settle, scope: ["Elixir.CommaWeb", "Elixir.Comma"]
+
+  import Comma.WorkspaceTestSupport
+  import Ecto.Query
+
+  alias Comma.{Accounts, MemberSourceItems, Recommendations, Repo, TelegramLinks}
+  alias Comma.Data.MemberSourceItem
+  alias CommaWeb.{HomeMail, ProactiveCheck, ProactiveDirectHome, ProactiveUnreadFallback}
+
+  alias SalixIM.{
+    ConversationQuestion,
+    ConversationServer,
+    Conversations,
+    MailInteraction,
+    ProviderConnects,
+    RouterConversationInput
+  }
+
+  alias SalixIM.TestSupport.BanditServer
+
+  defmodule TelegramAPI do
+    @moduledoc false
+    import Plug.Conn
+
+    def init(opts), do: opts
+
+    def call(conn, _opts) do
+      case {conn.method, conn.path_info} do
+        {"GET", ["bot" <> _token, "getMe"]} ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(
+            200,
+            Jason.encode!(%{
+              "ok" => true,
+              "result" => %{
+                "id" => 901,
+                "is_bot" => true,
+                "first_name" => "Comma",
+                "username" => "comma_product_bot"
+              }
+            })
+          )
+
+        {"POST", ["bot" <> _token, "sendMessage"]} ->
+          {:ok, raw, conn} = read_body(conn)
+
+          SystemsRuntime.Proc.send(
+            SystemsRuntime.fetch_env!(:comma_web, :direct_home_test_pid),
+            {:telegram_sent, Jason.decode!(raw)}
+          )
+
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, Jason.encode!(%{"ok" => true, "result" => %{"message_id" => 88}}))
+
+        _ ->
+          send_resp(conn, 404, "{}")
+      end
+    end
+  end
+
+  setup_all do
+    unless SystemsRuntime.Proc.whereis(BillingCore.Repo), do: start_supervised!(BillingCore.Repo)
+    Ecto.Adapters.SQL.Sandbox.mode(BillingCore.Repo, :manual)
+    :ok
+  end
+
+  setup do
+    comma_owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
+    billing_owner = Ecto.Adapters.SQL.Sandbox.start_owner!(BillingCore.Repo, shared: true)
+
+    previous =
+      for {app, key} <- [
+            {:salix_im, :telegram_api_base_url},
+            {:comma_web, :direct_home_test_pid},
+            {:comma_web, :proactive_direct_home_enabled}
+          ],
+          do: {app, key, SystemsRuntime.get_env(app, key)}
+
+    on_exit(fn ->
+      CommaWeb.TestRepoSandbox.stop_owner(comma_owner)
+      Ecto.Adapters.SQL.Sandbox.stop_owner(billing_owner)
+
+      for {app, key, value} <- previous do
+        if is_nil(value),
+          do: SystemsRuntime.delete_env(app, key),
+          else: SystemsRuntime.put_env(app, key, value)
+      end
+    end)
+
+    if SystemsRuntime.Proc.whereis(SalixStore.S3.Fake),
+      do: SalixStore.S3.Fake.reset(),
+      else: start_supervised!(SalixStore.S3.Fake)
+
+    Repo.delete_all(from(job in Oban.Job, where: job.queue == "comma_external"))
+
+    SystemsRuntime.put_env(
+      :salix_im,
+      :telegram_api_base_url,
+      BanditServer.serve_shared_plug!(TelegramAPI)
+    )
+
+    SystemsRuntime.put_env(:comma_web, :direct_home_test_pid, SystemsRuntime.Proc.self())
+    SystemsRuntime.delete_env(:comma_web, :proactive_direct_home_enabled)
+
+    {:ok, user} =
+      Accounts.create_user(%{
+        "email" => "direct-home-#{SystemsRuntime.Proc.unique_integer([:positive])}@comma.test"
+      })
+
+    assert :adopted = Accounts.adopt_locale(user["id"], "zh-CN")
+
+    workspace = create_ready_workspace!(user, %{"name" => "Direct Home Test"})
+    {:ok, desktop_session} = Accounts.create_session(user["id"], client_kind: "electron")
+    assert :ok = Accounts.Sessions.touch_active(desktop_session)
+
+    {:ok, profile} = Recommendations.ensure_runtime_profile(workspace["id"], user["id"])
+    daytime_tz = pick_daytime_timezone(SystemsClock.utc_now())
+    profile = Repo.update!(Ecto.Changeset.change(profile, timezone: daytime_tz))
+
+    {:ok, workspace, ctx, home} = HomeMail.context(user, %{}, workspace["default_group_id"])
+    connect_id = bind_telegram!(workspace, user["id"], "43001")
+
+    %{
+      user: user,
+      session: desktop_session,
+      workspace: workspace,
+      profile: profile,
+      daytime_tz: daytime_tz,
+      ctx: ctx,
+      home: home,
+      connect_id: connect_id
+    }
+  end
+
+  describe "unit: shorten_link_label/2 and build/1" do
+    test "shortens long titles cleanly and falls back when blank" do
+      assert ProactiveDirectHome.shorten_link_label("  Short   title  ", "GitHub") ==
+               "Short title"
+
+      long = String.duplicate("a", 60)
+      short = ProactiveDirectHome.shorten_link_label(long, "GitHub")
+      assert String.length(short) == 48
+      assert String.ends_with?(short, "…")
+
+      assert ProactiveDirectHome.shorten_link_label("   ", "Slack") == "Slack"
+      assert ProactiveDirectHome.shorten_link_label(nil, nil) == "Source"
+    end
+
+    test "builds localized ordinary direct_home with humanized link, Notebook footer, independent question card, and compact router_context" do
+      item = %{
+        "sourceId" => "src_gh",
+        "toolkit" => "github",
+        "app" => "GitHub",
+        "pool" => "ordinary",
+        "decision" => "interrupt",
+        "reason" => "zanwei requested your review on PR #7650",
+        "relationship" => "review_requested",
+        "recipient" => "pengxiao@cue.surf",
+        "title" => "Fix <@U123> timeout on proactive check",
+        "url" => "https://github.com/AFK-surf/Cue/pull/7650",
+        "facts" => %{
+          "author" => "zanwei",
+          "repo" => "AFK-surf/Cue",
+          "userNames" => %{"U123" => "Alice"}
+        },
+        "assessment" => %{
+          "role" => "act",
+          "link" => "review_requested",
+          "cost" => "PR blocked",
+          "reversible" => true
+        }
+      }
+
+      evidence = %{
+        "delivery" => %{"notebook" => "/Comma/Notebook.md"},
+        "linked" => [
+          %{
+            "kind" => "github_pull_request",
+            "url" => "https://github.com/AFK-surf/Cue/pull/7650",
+            "title" => "Fix timeout",
+            "state" => "open",
+            "merged" => false
+          }
+        ],
+        "execution" => %{
+          "actionable" => true,
+          "suggested_actions" => [
+            %{
+              "kind" => "sandbox_pr",
+              "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7650}
+            }
+          ]
+        }
+      }
+
+      payload =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: item,
+          message: "zanwei 请你评审 PR #7650。",
+          evidence: evidence,
+          profile: %{locale: "zh-CN", timezone: "Asia/Shanghai"},
+          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 12
+        })
+
+      assert payload["if_no_owner_after_seq"] == 12
+      assert payload["require_clean_state"] == true
+      assert payload["kind"] == "ordinary"
+      assert payload["advise_router"] == false
+
+      [text_block | rest] = payload["content"]
+      assert text_block["type"] == "text"
+      assert text_block["text"] =~ "zanwei 请你评审 PR #7650。"
+
+      assert text_block["text"] =~
+               "[Fix @Alice timeout on proactive check](https://github.com/AFK-surf/Cue/pull/7650)"
+
+      assert text_block["text"] =~ "其余事项见 [Notebook.md](comma:system-file/Comma/Notebook.md)。"
+
+      question = Enum.find(rest, &(&1["type"] == "question"))
+      assert question["independent"] == true
+      assert question["skip_behavior"] == "dismiss"
+      assert question["allow_other"] == true
+
+      assert Enum.any?(
+               question["choices"],
+               &(&1["id"] == "action_1" and &1["recommended"] == true)
+             )
+
+      assert Enum.any?(question["choices"], &(&1["id"] == "dismiss" and &1["action"] == "close"))
+
+      ctx = payload["router_context"]
+      assert ctx["home_conversation_id"] == "cnv1_home"
+      assert ctx["timezone"] == "Asia/Shanghai"
+      assert ctx["subject"] == "Fix @Alice timeout on proactive check"
+      assert ctx["facts"] == %{"author" => "zanwei", "repo" => "AFK-surf/Cue"}
+      assert is_binary(ctx["instruction"]) and ctx["instruction"] != ""
+    end
+
+    test "prep omits Notebook footer and question card" do
+      item = %{
+        "sourceId" => "src_cal",
+        "toolkit" => "googlecalendar",
+        "app" => "Calendar",
+        "pool" => "prep",
+        "decision" => "signal",
+        "reason" => "Meeting in 15 minutes",
+        "title" => "Weekly Architecture Sync",
+        "url" => "https://calendar.google.com/event/1",
+        "facts" => %{},
+        "assessment" => %{"role" => "calendar", "prep" => true, "signal" => true}
+      }
+
+      payload =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: item,
+          message: "15 分钟后是 Weekly Architecture Sync。",
+          evidence: %{
+            "delivery" => %{"notebook" => "/Comma/Notebook.md"},
+            "execution" => %{
+              "actionable" => true,
+              "suggested_actions" => [%{"kind" => "draft_task"}]
+            }
+          },
+          profile: %{locale: "en", timezone: "America/Los_Angeles"},
+          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 4
+        })
+
+      assert [%{"type" => "text", "text" => text}] = payload["content"]
+      refute text =~ "Notebook.md"
+      assert payload["kind"] == "prep"
+    end
+
+    test "omits question card when only generic draft_task is suggested and keeps sequential ids for grounded actions" do
+      alert_item = %{
+        "sourceId" => "src_mail",
+        "toolkit" => "gmail",
+        "app" => "Gmail",
+        "pool" => "ordinary",
+        "decision" => "interrupt",
+        "reason" => "DeepSeek platform balance below 1000 CNY",
+        "title" => "[ALERT - Error] [P2][PROD] 平台模型账户余额不足",
+        "url" => "https://mail.google.com/mail/#inbox/1a273cd399a1f082",
+        "facts" => %{"sender" => "Google Cloud Alerting <developer@cue.surf>"},
+        "assessment" => %{"role" => "act", "link" => "portrait", "reversible" => true}
+      }
+
+      alert_payload =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: alert_item,
+          message:
+            "DeepSeek balance is 994.8 CNY. Do you want me to keep a reminder until the alert clears?",
+          evidence: %{
+            "delivery" => %{"notebook" => "/Comma/Notebook.md"},
+            "execution" => %{
+              "actionable" => true,
+              "suggested_actions" => [
+                %{"kind" => "draft_task", "tool" => "proactive.act", "action" => "draft"}
+              ]
+            }
+          },
+          profile: %{locale: "en", timezone: "Asia/Singapore"},
+          read_recipe: %{"tool" => "composio.execute", "arguments" => %{}},
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 9
+        })
+
+      assert [%{"type" => "text", "text" => text}] = alert_payload["content"]
+      assert text =~ "Notebook.md"
+      assert is_nil(ConversationQuestion.question_block(alert_payload["content"]))
+      assert alert_payload["router_context"]["execution"]["actionable"] == true
+
+      # Filtering non-grounded suggestions before taking 2 keeps action_1 recommended.
+      mixed_payload =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: alert_item,
+          message: "Please inspect PR #7720.",
+          evidence: %{
+            "execution" => %{
+              "actionable" => true,
+              "suggested_actions" => [
+                %{"kind" => "draft_task"},
+                %{
+                  "kind" => "sandbox_pr",
+                  "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7720}
+                },
+                %{
+                  "kind" => "new_station_task",
+                  "station" => "Mac-Mini",
+                  "runs_on" => %{"kind" => "station", "device_id" => "dev-mac-mini"}
+                }
+              ]
+            }
+          },
+          profile: %{locale: "en", timezone: "Asia/Singapore"},
+          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 9
+        })
+
+      question = ConversationQuestion.question_block(mixed_payload["content"])
+      assert is_map(question)
+
+      assert [
+               %{
+                 "id" => "action_1",
+                 "label" => "Work on PR #7720 in Sandbox",
+                 "recommended" => true
+               },
+               %{"id" => "action_2", "label" => "Start task on Mac-Mini"},
+               %{"id" => "dismiss", "action" => "close"}
+             ] =
+               Enum.map(
+                 question["choices"],
+                 &Map.take(&1, ["id", "label", "recommended", "action"])
+               )
+
+      # Malformed or ungrounded execution targets are dropped cleanly without crashing.
+      malformed_payload =
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item: alert_item,
+          message: "Check malformed suggestions.",
+          evidence: %{
+            "execution" => %{
+              "actionable" => true,
+              "suggested_actions" => [
+                %{"kind" => "sandbox_pr", "repo" => "not-a-map"},
+                %{"kind" => "sandbox_pr", "repo" => %{"pull_request" => 7720}},
+                %{
+                  "kind" => "sandbox_pr",
+                  "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 0}
+                },
+                %{"kind" => "sandbox_repo", "repo" => %{}},
+                %{"kind" => "new_station_task", "station" => "Mac-Mini"},
+                %{
+                  "kind" => "new_station_task",
+                  "station" => "   ",
+                  "runs_on" => %{"kind" => "station", "device_id" => "dev-1"}
+                }
+              ]
+            }
+          },
+          profile: %{locale: "en", timezone: "Asia/Singapore"},
+          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 9
+        })
+
+      assert is_nil(ConversationQuestion.question_block(malformed_payload["content"]))
+    end
+  end
+
+  describe "unit: delivery_mode/1 escalation gates" do
+    test "routes safe routine items directly and escalates every safety/dynamic gate to Router",
+         c do
+      group = c.workspace["default_group_id"]
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+
+      base = %{
+        direct_code?: false,
+        item: %{
+          "pool" => "ordinary",
+          "relationship" => "review_requested",
+          "assessment" => %{"role" => "act", "reversible" => true}
+        },
+        message: "Please review PR #7650.",
+        evidence: %{"linked" => []},
+        conversation: conv,
+        current: nil,
+        continues: nil,
+        group_id: group,
+        home: c.home,
+        snapshot_tail_seq: snap_seq
+      }
+
+      assert ProactiveDirectHome.delivery_mode(base) == :direct
+
+      # direct_code? bypasses even when kill switch is off
+      SystemsRuntime.put_env(:comma_web, :proactive_direct_home_enabled, false)
+      assert ProactiveDirectHome.delivery_mode(%{base | direct_code?: true}) == :direct_code
+      assert ProactiveDirectHome.delivery_mode(base) == {:router, :disabled}
+      SystemsRuntime.delete_env(:comma_web, :proactive_direct_home_enabled)
+
+      # Non-fast-pass code escalates
+      assert ProactiveDirectHome.delivery_mode(put_in(base, [:item, "pool"], "code")) ==
+               {:router, :code_unverified}
+
+      # Untrusted junk escalates
+      assert ProactiveDirectHome.delivery_mode(
+               put_in(base, [:item, "relationship"], "in_your_junk_folder")
+             ) == {:router, :untrusted_junk}
+
+      # Empty message escalates
+      assert ProactiveDirectHome.delivery_mode(%{base | message: "   "}) ==
+               {:router, :empty_message}
+
+      # Gate 2: non-empty linked_after_screening escalates; empty [] stays direct
+      assert ProactiveDirectHome.delivery_mode(%{
+               base
+               | evidence: %{"linked_after_screening" => []}
+             }) == :direct
+
+      assert ProactiveDirectHome.delivery_mode(%{
+               base
+               | evidence: %{"linked_after_screening" => [%{"kind" => "github_pull_request"}]}
+             }) == {:router, :linked_after_screening}
+
+      # Gate 3: active task or schedule on current matter escalates
+      assert ProactiveDirectHome.delivery_mode(%{base | current: %{"task_id" => "cnv1_task"}}) ==
+               {:router, :active_task_or_schedule}
+
+      assert ProactiveDirectHome.delivery_mode(%{
+               base
+               | current: %{"schedule_id" => "sch1_snooze"}
+             }) == {:router, :active_task_or_schedule}
+
+      # Continues: plain active prior matter stays direct; missing/handled/task-linked escalates
+      conv_with_prev = fn state, extra ->
+        Map.put(
+          conv,
+          "metadata",
+          Map.put(conv["metadata"] || %{}, "mail_interactions", %{
+            "prev_key" => Map.merge(%{"state" => state}, extra)
+          })
+        )
+      end
+
+      assert ProactiveDirectHome.delivery_mode(%{
+               base
+               | continues: %{"key" => "prev_key"},
+                 conversation: conv_with_prev.("active", %{})
+             }) == :direct
+
+      assert ProactiveDirectHome.delivery_mode(%{
+               base
+               | continues: %{"key" => "prev_key"},
+                 conversation: conv_with_prev.("handled", %{})
+             }) == {:router, :continues_changed}
+
+      assert ProactiveDirectHome.delivery_mode(%{
+               base
+               | continues: %{"key" => "prev_key"},
+                 conversation: conv_with_prev.("active", %{"task_id" => "cnv1_task"})
+             }) == {:router, :continues_changed}
+
+      assert ProactiveDirectHome.delivery_mode(%{
+               base
+               | continues: %{"key" => "missing_key"}
+             }) == {:router, :continues_changed}
+
+      # Missing snapshot fails open to Router
+      assert ProactiveDirectHome.delivery_mode(%{base | snapshot_tail_seq: nil}) ==
+               {:router, :missing_snapshot}
+
+      # Gate 1: non-owner agent message stays direct; owner message escalates
+      assert {:ok, _} =
+               ConversationServer.append_group_conversation_message(group, c.home, %{
+                 "actor_type" => "agent",
+                 "agent_id" => c.workspace["router_agent_id"],
+                 "content" => [%{"type" => "text", "text" => "Prior direct note"}],
+                 "delivery_filter" => %{"participant_ids" => []}
+               })
+
+      assert ProactiveDirectHome.delivery_mode(base) == :direct
+
+      assert {:ok, _} =
+               RouterConversationInput.append_user_message(group, %{
+                 "content" => "PR #7650 我刚合了"
+               })
+
+      assert ProactiveDirectHome.delivery_mode(base) == {:router, :home_user_activity}
+    end
+  end
+
+  describe "integration: ProactiveCheck.route_screened + HomeMail + ProactiveUnreadFallback" do
+    test "default-ON online ordinary alert posts directly with card + silent context, schedules 180s fallback, and folds close tap with zero wake",
+         c do
+      group = c.workspace["default_group_id"]
+      now_ms = SystemsClock.system_time(:millisecond)
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+
+      item =
+        insert_pending_item!(c.profile, "github", "https://github.com/AFK-surf/Cue/pull/7680", %{
+          "title" => "Fix proactive latency",
+          "relationship" => "review_requested",
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "reason" => "zanwei requested review",
+          "facts" => %{"author" => "zanwei", "repo" => "AFK-surf/Cue"},
+          "linked" => [
+            %{
+              "kind" => "github_pull_request",
+              "url" => "https://github.com/AFK-surf/Cue/pull/7680",
+              "state" => "open",
+              "merged" => false
+            }
+          ],
+          "assessment" => %{
+            "role" => "act",
+            "link" => "review_requested",
+            "cost" => "PR blocked",
+            "reversible" => true
+          }
+        })
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv,
+                 [{item, {:ok, {:handoff, item, "zanwei 请你评审 PR #7680。"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
+
+      # Visible Router reply posted directly with localized question card.
+      agent_msg =
+        Enum.find(messages, &(&1["kind"] == "message" and &1["actor_type"] == "agent"))
+
+      assert is_map(agent_msg)
+      question = ConversationQuestion.question_block(agent_msg["content"])
+      assert is_map(question)
+      assert question["independent"] == true
+      assert question["prompt"] == "需要我怎么跟进？"
+
+      # Silent no_wake context note carries key/generation/timezone/locale/facts without waking Router.
+      ctx_msg =
+        Enum.find(
+          messages,
+          &(get_in(&1, ["metadata", "event_type"]) == "proactive_direct_notified")
+        )
+
+      assert is_map(ctx_msg)
+      assert length(get_in(ctx_msg, ["delivery_filter", "participant_ids"]) || []) == 1
+      assert ctx_msg["agent_input"][:no_wake] == true or ctx_msg["agent_input"]["no_wake"] == true
+
+      ctx_json =
+        Jason.decode!(ctx_msg["agent_input"][:content] || ctx_msg["agent_input"]["content"])
+
+      assert is_binary(ctx_json["key"])
+      assert is_integer(ctx_json["generation"])
+      assert ctx_json["timezone"] == c.daytime_tz
+      assert ctx_json["locale"] == "zh-CN"
+      assert ctx_json["subject"] == "Fix proactive latency"
+      assert ctx_json["facts"]["author"] == "zanwei"
+
+      # Online (app_active: true) schedules 180s unread fallback.
+      assert [job] = fallback_jobs()
+      assert job.state == "scheduled"
+      diff = DateTime.diff(job.scheduled_at, job.inserted_at, :second)
+      assert diff >= 175 and diff <= 300
+
+      # Tapping close choice folds card without waking Router.
+      assert {:ok, close_res} =
+               RouterConversationInput.append_user_message(group, %{
+                 "reply_to_message_id" => agent_msg["message_id"],
+                 "content" => [
+                   %{"type" => "text", "text" => "先不用"},
+                   %{
+                     "type" => "question_answer",
+                     "question_message_id" => agent_msg["message_id"],
+                     "choice_ids" => ["dismiss"]
+                   }
+                 ]
+               })
+
+      {:ok, close_msg} =
+        Conversations.get_group_conversation_message(group, c.home, close_res["message_id"])
+
+      assert get_in(close_msg, ["delivery_filter", "participant_ids"]) == []
+    end
+
+    test "default-ON offline ordinary alert enqueues immediate 0s Telegram forward with clean text",
+         c do
+      group = c.workspace["default_group_id"]
+      assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
+      refute Accounts.present?(c.user["id"])
+
+      now_ms = SystemsClock.system_time(:millisecond)
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+
+      item =
+        insert_pending_item!(c.profile, "slack", "https://team.slack.com/archives/C1/p1", %{
+          "title" => "Deploy freeze sign-off",
+          "relationship" => "mentioned_you",
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "reason" => "Teammate asked for approval",
+          "linked" => [],
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "cost" => "Release waits",
+            "reversible" => true
+          }
+        })
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv,
+                 [{item, {:ok, {:handoff, item, "Alex 在 #release 请你确认发版。"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      assert [job] = fallback_jobs()
+      assert job.state == "available"
+      assert abs(DateTime.diff(job.scheduled_at, job.inserted_at, :second)) <= 2
+
+      assert :ok = ProactiveUnreadFallback.perform(job)
+      settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => sent_text}})
+      assert sent_text =~ "Alex 在 #release 请你确认发版。"
+      assert sent_text =~ "Deploy freeze sign-off"
+      assert sent_text =~ "https://team.slack.com/archives/C1/p1"
+      refute sent_text =~ "Notebook.md"
+      refute sent_text =~ "先不用"
+    end
+
+    test "meeting_prep routes directly to Home with zero card and zero personal IM fallback", c do
+      group = c.workspace["default_group_id"]
+      assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
+
+      now_ms = SystemsClock.system_time(:millisecond)
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+
+      prep_item = %{
+        "id" => "prep-1",
+        "meeting_prep" => true,
+        "prep_start_ms" => now_ms + 15 * 60_000,
+        "sourceId" => "src_cal",
+        "sourceVersion" => "prep:v1",
+        "toolkit" => "googlecalendar",
+        "app" => "Calendar",
+        "url" => "https://calendar.google.com/event/prep1",
+        "title" => "Design Review",
+        "relationship" => "upcoming_meeting_prep",
+        "decision" => "signal",
+        "urgency" => "normal",
+        "role" => "calendar",
+        "reason" => "Meeting in 15m",
+        "linked" => [],
+        "assessment" => %{
+          "role" => "calendar",
+          "link" => "named",
+          "prep" => true,
+          "signal" => true
+        }
+      }
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv,
+                 [{prep_item, {:ok, {:handoff, prep_item, "15 分钟后开 Design Review。"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
+      agent_msg = Enum.find(messages, &(&1["kind"] == "message" and &1["actor_type"] == "agent"))
+      assert is_map(agent_msg)
+      assert is_nil(ConversationQuestion.question_block(agent_msg["content"]))
+      assert fallback_jobs() == []
+    end
+
+    test "Gate 1 owner activity after snapshot escalates cleanly to Router handoff with zero visible direct post",
+         c do
+      group = c.workspace["default_group_id"]
+      now_ms = SystemsClock.system_time(:millisecond)
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+
+      # Owner replies in Home after screening snapshot.
+      assert {:ok, _} =
+               RouterConversationInput.append_user_message(group, %{
+                 "content" => "PR #7681 我已经自己处理了"
+               })
+
+      item =
+        insert_pending_item!(c.profile, "github", "https://github.com/AFK-surf/Cue/pull/7681", %{
+          "title" => "PR #7681",
+          "relationship" => "review_requested",
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "reason" => "Review requested",
+          "linked" => [],
+          "assessment" => %{"role" => "act", "link" => "review_requested", "reversible" => true}
+        })
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv,
+                 [{item, {:ok, {:handoff, item, "请审 PR #7681。"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
+      refute Enum.any?(messages, &(&1["kind"] == "message" and &1["actor_type"] == "agent"))
+
+      handoff =
+        Enum.find(
+          messages,
+          &(is_map(&1["agent_input"]) and
+              &1["agent_input"][:no_wake] != true and &1["agent_input"]["no_wake"] != true)
+        )
+
+      assert is_map(handoff)
+      assert fallback_jobs() == []
+    end
+
+    test "HomeMail pending resume of direct_home present finishes delivery and enqueues offline IM fallback",
+         c do
+      group = c.workspace["default_group_id"]
+      router = c.workspace["router_agent_id"]
+      assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
+      refute Accounts.present?(c.user["id"])
+
+      assert :ok = ProactiveUnreadFallback.ensure_read_baseline(c.workspace)
+
+      key = MailInteraction.key("slack", "pending-direct-recovery-1")
+      req_id = "check:pending-direct-recovery-1"
+
+      pending_cmd = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "key" => key,
+        "request_id" => req_id,
+        "account_id" => "slack",
+        "thread_id" => "pending-direct-recovery-1",
+        "message_id" => "m1",
+        "subject" => "Pending Direct",
+        "text" => "崩溃恢复后的直发提醒。",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "崩溃恢复后的直发提醒。"}],
+          "metadata" => %{"proactive_direct" => true, "proactive_pool" => "reserve"},
+          "kind" => "reserve",
+          "reason" => "Urgent",
+          "client_request_prefix" => "proactive-direct:",
+          "context_key_prefix" => "proactive-direct-ctx:",
+          "event_type" => "proactive_direct_notified",
+          "advise_router" => false,
+          "router_context" => %{}
+        }
+      }
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+      existing = Map.get(conv["metadata"] || %{}, "mail_interactions") || %{}
+
+      pending_entry = %{
+        "owner_id" => c.user["id"],
+        "account_id" => "slack",
+        "thread_id" => "pending-direct-recovery-1",
+        "message_id" => "m1",
+        "subject" => "Pending Direct",
+        "generation" => 1,
+        "state" => "active",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "decision" => %{"decision" => "notify", "reason" => "Urgent"},
+        "request_id" => req_id,
+        "pending" => %{"command" => pending_cmd}
+      }
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 Map.put(existing, key, pending_entry)
+               )
+
+      assert {:ok, resumed} =
+               HomeMail.action(c.user, %{}, group, %{
+                 "action" => "resume",
+                 "key" => key,
+                 "generation" => 1,
+                 "request_id" => "resume-direct-recovery-1"
+               })
+
+      assert is_binary(resumed["home_message_id"])
+      assert [job] = fallback_jobs()
+      assert job.state == "available"
+      assert :ok = ProactiveUnreadFallback.perform(job)
+      settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => "崩溃恢复后的直发提醒。"}})
+
+      # Verify router agent id matches visible message.
+      {:ok, msg} =
+        Conversations.get_group_conversation_message(group, c.home, resumed["home_message_id"])
+
+      assert msg["agent_id"] == router
+    end
+
+    test "same-batch resolved matter closes A so sibling B continuing A escalates to Router instead of direct",
+         c do
+      group = c.workspace["default_group_id"]
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      # Seed active matter A in Home.
+      item_a =
+        insert_pending_item!(c.profile, "github", "https://github.com/AFK-surf/Cue/pull/7701", %{
+          "title" => "PR #7701",
+          "relationship" => "review_requested",
+          "linked" => []
+        })
+
+      {:ok, _hist, snap_seq0} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv0} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv0,
+                 [
+                   {item_a,
+                    {:ok,
+                     {:handoff,
+                      Map.merge(item_a, %{
+                        "decision" => "interrupt",
+                        "urgency" => "high",
+                        "role" => "act",
+                        "reason" => "Initial review request",
+                        "assessment" => %{
+                          "role" => "act",
+                          "link" => "review_requested",
+                          "reversible" => false,
+                          "cost" => "Blocking release"
+                        }
+                      }), "请评审 PR #7701。"}}}
+                 ],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq0
+               )
+
+      {:ok, conv1} = Conversations.get_group_conversation_record(group, c.home)
+      [key_a] = Map.keys(MailInteraction.entries(conv1))
+      {:ok, _hist, snap_seq1} = ProactiveDirectHome.snapshot_history(group, c.home)
+      Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveUnreadFallback"))
+
+      # Now batch has: item_a2 resolved (which settles A -> handled) AND item_b continuing A.
+      item_a2 =
+        insert_pending_item!(c.profile, "github", "https://github.com/AFK-surf/Cue/pull/7701", %{
+          "title" => "PR #7701 merged",
+          "excerpt" => "Merged",
+          "relationship" => "review_requested",
+          "linked" => []
+        })
+
+      item_b =
+        insert_pending_item!(c.profile, "slack", "https://team.slack.com/archives/C9/p7701", %{
+          "title" => "Follow-up on PR #7701",
+          "relationship" => "mentioned_you",
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "reason" => "Continues PR #7701",
+          "linked" => [],
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "reversible" => false,
+            "cost" => "Needs verification",
+            "continues" => %{"key" => key_a, "subject" => "PR #7701"}
+          }
+        })
+
+      {:ok, msgs_before} = Conversations.list_group_conversation_messages(group, c.home)
+
+      agent_count_before =
+        Enum.count(msgs_before, &(&1["kind"] == "message" and &1["actor_type"] == "agent"))
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv1,
+                 [
+                   {item_a2,
+                    {:ok,
+                     {:settle, "resolved",
+                      %{"role" => "act", "reason" => "PR #7701 already merged"}}}},
+                   {item_b, {:ok, {:handoff, item_b, "关于 PR #7701 的跟进消息。"}}}
+                 ],
+                 now_ms + 1_000,
+                 3,
+                 snapshot_tail_seq: snap_seq1
+               )
+
+      {:ok, msgs_after} = Conversations.list_group_conversation_messages(group, c.home)
+
+      assert Enum.count(msgs_after, &(&1["kind"] == "message" and &1["actor_type"] == "agent")) ==
+               agent_count_before
+
+      assert Enum.any?(msgs_after, fn m ->
+               is_map(m["agent_input"]) and
+                 m["agent_input"][:no_wake] != true and m["agent_input"]["no_wake"] != true and
+                 String.contains?(
+                   m["agent_input"][:content] || m["agent_input"]["content"] || "",
+                   "Follow-up on PR #7701"
+                 )
+             end)
+
+      assert fallback_jobs() == []
+    end
+
+    test "lock-held atomic retry escalates to Router when hot window is archived or content is invalid",
+         c do
+      group = c.workspace["default_group_id"]
+      router = c.workspace["router_agent_id"]
+      now_ms = SystemsClock.system_time(:millisecond)
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+
+      assert {:ok, _} =
+               ConversationServer.append_group_conversation_message(group, c.home, %{
+                 "actor_type" => "agent",
+                 "agent_id" => router,
+                 "content" => [%{"type" => "text", "text" => "Prior archived notice"}],
+                 "delivery_filter" => %{"participant_ids" => []}
+               })
+
+      assert {:ok, archive} = ConversationServer.archive_messages(group, c.home)
+      assert is_integer(archive.first_seq) and is_integer(archive.last_seq)
+      assert archive.last_seq >= snap_seq + 1
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+
+      item =
+        insert_pending_item!(c.profile, "github", "https://github.com/AFK-surf/Cue/pull/7702", %{
+          "title" => "PR #7702 atomic race",
+          "relationship" => "review_requested",
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "reason" => "Blocking release",
+          "linked" => [],
+          "assessment" => %{
+            "role" => "act",
+            "link" => "review_requested",
+            "reversible" => false,
+            "cost" => "Release blocked"
+          }
+        })
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv,
+                 [{item, {:ok, {:handoff, item, "请审 PR #7702。"}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      assert fallback_jobs() == []
+
+      {:ok, msgs} = Conversations.list_group_conversation_messages(group, c.home)
+
+      refute Enum.any?(msgs, fn m ->
+               m["kind"] == "message" and m["actor_type"] == "agent" and
+                 Enum.any?(
+                   List.wrap(m["content"]),
+                   &String.contains?(&1["text"] || "", "PR #7702")
+                 )
+             end)
+
+      assert Enum.any?(msgs, fn m ->
+               is_map(m["agent_input"]) and
+                 m["agent_input"][:no_wake] != true and m["agent_input"]["no_wake"] != true and
+                 String.contains?(
+                   m["agent_input"][:content] || m["agent_input"]["content"] || "",
+                   "PR #7702"
+                 )
+             end)
+
+      # Invalid agent content ({comma:task/...}) atomically falls back to Router without posting directly.
+      {:ok, _hist2, snap_seq2} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv2} = Conversations.get_group_conversation_record(group, c.home)
+
+      item_bad =
+        insert_pending_item!(c.profile, "slack", "https://team.slack.com/archives/C9/p7703", %{
+          "title" => "Task marker text",
+          "relationship" => "mentioned_you",
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "reason" => "Blocking release",
+          "linked" => [],
+          "assessment" => %{
+            "role" => "act",
+            "link" => "named",
+            "reversible" => false,
+            "cost" => "Blocked"
+          }
+        })
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv2,
+                 [{item_bad, {:ok, {:handoff, item_bad, "请看任务\n{comma:task/cnv1_xyz}"}}}],
+                 now_ms + 1_000,
+                 3,
+                 snapshot_tail_seq: snap_seq2
+               )
+
+      assert fallback_jobs() == []
+
+      {:ok, msgs2} = Conversations.list_group_conversation_messages(group, c.home)
+
+      assert Enum.any?(msgs2, fn m ->
+               is_map(m["agent_input"]) and
+                 m["agent_input"][:no_wake] != true and m["agent_input"]["no_wake"] != true and
+                 String.contains?(
+                   m["agent_input"][:content] || m["agent_input"]["content"] || "",
+                   "Task marker text"
+                 )
+             end)
+    end
+
+    test "ProactiveCheck.consume recovers crashed pending and post-commit direct_home without duplicate Home posts or lost fallback",
+         c do
+      group = c.workspace["default_group_id"]
+      assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
+      assert :ok = ProactiveUnreadFallback.ensure_read_baseline(c.workspace)
+
+      # 1) Crash after reserve (pending command saved, Home message not yet posted).
+      item1 =
+        insert_pending_item!(c.profile, "slack", "https://team.slack.com/archives/C9/p8001", %{
+          "title" => "Crash point 1",
+          "relationship" => "mentioned_you"
+        })
+
+      ref1 =
+        CommaWeb.ProactiveRoutine.reference(
+          item1["sourceId"],
+          item1["url"],
+          item1["promptContext"],
+          nil,
+          nil,
+          item1["sourceVersion"],
+          "slack"
+        )
+
+      key1 = MailInteraction.key(item1["sourceId"], ref1["source_ref"])
+
+      req1 =
+        "check:" <>
+          Base.encode16(:crypto.hash(:sha256, key1 <> ref1["observation_id"]), case: :lower)
+
+      pending_cmd1 = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "key" => key1,
+        "request_id" => req1,
+        "account_id" => item1["sourceId"],
+        "thread_id" => ref1["source_ref"],
+        "message_id" => ref1["observation_id"],
+        "subject" => "Crash point 1",
+        "text" => "断点一恢复直发。",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "断点一恢复直发。"}],
+          "metadata" => %{"proactive_direct" => true, "proactive_pool" => "reserve"},
+          "kind" => "reserve",
+          "reason" => "Urgent",
+          "client_request_prefix" => "proactive-direct:",
+          "context_key_prefix" => "proactive-direct-ctx:",
+          "event_type" => "proactive_direct_notified",
+          "advise_router" => false,
+          "router_context" => %{}
+        }
+      }
+
+      {:ok, conv0} = Conversations.get_group_conversation_record(group, c.home)
+      existing0 = Map.get(conv0["metadata"] || %{}, "mail_interactions") || %{}
+
+      pending_entry1 = %{
+        "owner_id" => c.user["id"],
+        "account_id" => item1["sourceId"],
+        "thread_id" => ref1["source_ref"],
+        "message_id" => ref1["observation_id"],
+        "subject" => "Crash point 1",
+        "generation" => 1,
+        "state" => "active",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "decision" => %{"decision" => "notify", "reason" => "Urgent"},
+        "request_id" => req1,
+        "pending" => %{"command" => pending_cmd1}
+      }
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 Map.put(existing0, key1, pending_entry1)
+               )
+
+      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      assert [job1] = fallback_jobs()
+      assert job1.state == "available"
+      assert :ok = ProactiveUnreadFallback.perform(job1)
+      settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => "断点一恢复直发。"}})
+
+      assert Repo.get!(MemberSourceItem, item1["id"]).attention["outcome"] == "routed"
+
+      # 2) Crash AFTER finalize cleared pending, BEFORE fallback enqueue & BEFORE source settle:
+      Repo.delete_all(from(j in Oban.Job, where: j.worker == "CommaWeb.ProactiveUnreadFallback"))
+
+      item2 =
+        insert_pending_item!(c.profile, "slack", "https://team.slack.com/archives/C9/p8002", %{
+          "title" => "Crash point 2",
+          "relationship" => "mentioned_you"
+        })
+
+      ref2 =
+        CommaWeb.ProactiveRoutine.reference(
+          item2["sourceId"],
+          item2["url"],
+          item2["promptContext"],
+          nil,
+          nil,
+          item2["sourceVersion"],
+          "slack"
+        )
+
+      key2 = MailInteraction.key(item2["sourceId"], ref2["source_ref"])
+
+      req2 =
+        "check:" <>
+          Base.encode16(:crypto.hash(:sha256, key2 <> ref2["observation_id"]), case: :lower)
+
+      assert {:ok, _committed2} =
+               ConversationServer.mail_interaction(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 c.workspace["router_agent_id"],
+                 %{
+                   "action" => "present",
+                   "automatic" => true,
+                   "pool" => "reserve",
+                   "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+                   "key" => key2,
+                   "request_id" => req2,
+                   "account_id" => item2["sourceId"],
+                   "thread_id" => ref2["source_ref"],
+                   "message_id" => ref2["observation_id"],
+                   "subject" => "Crash point 2",
+                   "text" => "断点二补队直发。",
+                   "direct_home" => %{
+                     "content" => [%{"type" => "text", "text" => "断点二补队直发。"}],
+                     "metadata" => %{"proactive_direct" => true, "proactive_pool" => "reserve"},
+                     "kind" => "reserve",
+                     "reason" => "Urgent",
+                     "client_request_prefix" => "proactive-direct:",
+                     "context_key_prefix" => "proactive-direct-ctx:",
+                     "event_type" => "proactive_direct_notified",
+                     "advise_router" => false,
+                     "router_context" => %{}
+                   }
+                 }
+               )
+
+      assert fallback_jobs() == []
+      assert {:ok, :idle} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+      assert [job2] = fallback_jobs()
+      assert job2.state == "available"
+      assert :ok = ProactiveUnreadFallback.perform(job2)
+      settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => "断点二补队直发。"}})
+      assert Repo.get!(MemberSourceItem, item2["id"]).attention["outcome"] == "routed_earlier"
+    end
+
+    test "HomeMail invalid past snooze on pending direct_home fails before resuming without dropping pending recovery",
+         c do
+      group = c.workspace["default_group_id"]
+      assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
+      assert :ok = ProactiveUnreadFallback.ensure_read_baseline(c.workspace)
+
+      key = MailInteraction.key("slack", "invalid-snooze-pending-1")
+      req_id = "check:invalid-snooze-pending-1"
+
+      pending_cmd = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "key" => key,
+        "request_id" => req_id,
+        "account_id" => "slack",
+        "thread_id" => "invalid-snooze-pending-1",
+        "message_id" => "m1",
+        "subject" => "Invalid Snooze",
+        "text" => "过期延后不能丢兜底。",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "过期延后不能丢兜底。"}],
+          "reason" => "Urgent"
+        }
+      }
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+      existing = Map.get(conv["metadata"] || %{}, "mail_interactions") || %{}
+
+      pending_entry = %{
+        "owner_id" => c.user["id"],
+        "account_id" => "slack",
+        "thread_id" => "invalid-snooze-pending-1",
+        "message_id" => "m1",
+        "subject" => "Invalid Snooze",
+        "generation" => 1,
+        "state" => "active",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "decision" => %{"decision" => "notify", "reason" => "Urgent"},
+        "request_id" => req_id,
+        "pending" => %{"command" => pending_cmd}
+      }
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 Map.put(existing, key, pending_entry)
+               )
+
+      past_ms = SystemsClock.system_time(:millisecond) - 60_000
+
+      assert {:error, :future_mail_reminder_required} =
+               HomeMail.action(c.user, %{}, group, %{
+                 "action" => "snooze",
+                 "key" => key,
+                 "generation" => 1,
+                 "request_id" => "snooze-past-1",
+                 "run_at" => past_ms
+               })
+
+      assert {:ok, resumed} =
+               HomeMail.action(c.user, %{}, group, %{
+                 "action" => "resume",
+                 "key" => key,
+                 "generation" => 1,
+                 "request_id" => "resume-after-invalid-snooze"
+               })
+
+      assert is_binary(resumed["home_message_id"])
+      assert [job] = fallback_jobs()
+      assert job.state == "available"
+    end
+
+    test "failed pending direct_home replay keeps the source item pending out of normal queue while healthy items still recover",
+         c do
+      group = c.workspace["default_group_id"]
+      assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
+      assert :ok = ProactiveUnreadFallback.ensure_read_baseline(c.workspace)
+
+      bad_url = "https://github.com/AFK-surf/Cue/pull/7720"
+      good_url = "https://afk-ai.slack.com/archives/C123/p1797000001"
+
+      bad_item =
+        insert_pending_item!(c.profile, "github", bad_url, %{"title" => "Replay failure item"})
+
+      profile = Repo.get!(Comma.Data.RecommendationProfile, c.profile.id)
+
+      good_item =
+        insert_pending_item!(profile, "slack", good_url, %{"title" => "Healthy replay sibling"})
+
+      bad_ref =
+        CommaWeb.ProactiveRoutine.reference(
+          bad_item["sourceId"],
+          bad_item["url"],
+          "",
+          nil,
+          nil,
+          bad_item["sourceVersion"],
+          "github"
+        )
+
+      good_ref =
+        CommaWeb.ProactiveRoutine.reference(
+          good_item["sourceId"],
+          good_item["url"],
+          "",
+          nil,
+          nil,
+          good_item["sourceVersion"],
+          "slack"
+        )
+
+      bad_key = MailInteraction.key(bad_item["sourceId"], bad_ref["source_ref"])
+      good_key = MailInteraction.key(good_item["sourceId"], good_ref["source_ref"])
+
+      bad_cmd = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "key" => bad_key,
+        "request_id" => "check:replay-fail-1",
+        "account_id" => bad_item["sourceId"],
+        "thread_id" => bad_ref["source_ref"],
+        "message_id" => bad_ref["observation_id"],
+        "subject" => bad_item["title"],
+        "text" => "{comma:task/tsk_invalid_replay}",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "{comma:task/tsk_invalid_replay}"}],
+          "reason" => "Trigger deterministic append error on replay"
+        }
+      }
+
+      good_cmd = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+        "key" => good_key,
+        "request_id" => "check:replay-good-1",
+        "account_id" => good_item["sourceId"],
+        "thread_id" => good_ref["source_ref"],
+        "message_id" => good_ref["observation_id"],
+        "subject" => good_item["title"],
+        "text" => "健康项正常恢复。",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "健康项正常恢复。"}],
+          "reason" => "Healthy sibling recovery"
+        }
+      }
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+      existing = Map.get(conv["metadata"] || %{}, "mail_interactions") || %{}
+
+      seeded =
+        existing
+        |> Map.put(bad_key, %{
+          "owner_id" => c.user["id"],
+          "account_id" => bad_item["sourceId"],
+          "thread_id" => bad_ref["source_ref"],
+          "message_id" => bad_ref["observation_id"],
+          "subject" => bad_item["title"],
+          "generation" => 1,
+          "state" => "active",
+          "automatic" => true,
+          "pool" => "reserve",
+          "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+          "decision" => %{"decision" => "notify", "reason" => "Urgent"},
+          "request_id" => "check:replay-fail-1",
+          "pending" => %{"command" => bad_cmd}
+        })
+        |> Map.put(good_key, %{
+          "owner_id" => c.user["id"],
+          "account_id" => good_item["sourceId"],
+          "thread_id" => good_ref["source_ref"],
+          "message_id" => good_ref["observation_id"],
+          "subject" => good_item["title"],
+          "generation" => 1,
+          "state" => "active",
+          "automatic" => true,
+          "pool" => "reserve",
+          "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+          "decision" => %{"decision" => "notify", "reason" => "Healthy sibling recovery"},
+          "request_id" => "check:replay-good-1",
+          "pending" => %{"command" => good_cmd}
+        })
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 seeded
+               )
+
+      assert {:error, {:direct_home_recovery_failed, {^bad_key, _reason}}} =
+               ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+
+      # Healthy sibling recovered and settled cleanly; failed item remains pending (never settled).
+      assert Repo.get!(MemberSourceItem, good_item["id"]).attention["outcome"] == "routed"
+      assert is_nil(Repo.get!(MemberSourceItem, bad_item["id"]).attention["outcome"])
+      assert [job] = fallback_jobs()
+      assert job.args["key"] == good_key
+    end
+
+    test "meeting_prep crash recovery replays reserved pending and settles committed entries without double spend",
+         c do
+      group = c.workspace["default_group_id"]
+      router = c.workspace["router_agent_id"]
+      assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
+      assert :ok = ProactiveUnreadFallback.ensure_read_baseline(c.workspace)
+
+      now_ms = SystemsClock.system_time(:millisecond)
+      start_1 = DateTime.from_unix!(now_ms + 15 * 60_000, :millisecond) |> DateTime.to_iso8601()
+      end_1 = DateTime.from_unix!(now_ms + 45 * 60_000, :millisecond) |> DateTime.to_iso8601()
+      start_2 = DateTime.from_unix!(now_ms + 20 * 60_000, :millisecond) |> DateTime.to_iso8601()
+      end_2 = DateTime.from_unix!(now_ms + 50 * 60_000, :millisecond) |> DateTime.to_iso8601()
+
+      cal_source_id = "src_googlecalendar"
+      now_dt = SystemsClock.utc_now()
+
+      sources =
+        [
+          %{"connectionId" => cal_source_id, "toolkit" => "googlecalendar", "enabled" => true}
+          | Enum.reject(c.profile.sources || [], &(&1["connectionId"] == cal_source_id))
+        ]
+
+      _profile =
+        Repo.update!(Ecto.Changeset.change(c.profile, sources: sources, relevance_mode: "member"))
+
+      events = [
+        %{
+          "item_key" => "cal:prep-recover-1",
+          "toolkit" => "googlecalendar",
+          "app" => "Google Calendar",
+          "url" => "https://calendar.google.com/event/prep-recover-1",
+          "title" => "Design Sync 1",
+          "excerpt" => "Review API contract",
+          "relationship" => "calendar_event",
+          "facts" => %{
+            "start" => start_1,
+            "end" => end_1,
+            "status" => "confirmed",
+            "attendeeCount" => 3,
+            "attendees" => ["alice@example.com", "bob@example.com", "peng@example.com"]
+          },
+          "context" => %{}
+        },
+        %{
+          "item_key" => "cal:prep-recover-2",
+          "toolkit" => "googlecalendar",
+          "app" => "Google Calendar",
+          "url" => "https://calendar.google.com/event/prep-recover-2",
+          "title" => "Release Sync 2",
+          "excerpt" => "Go/No-Go checklist",
+          "relationship" => "calendar_event",
+          "facts" => %{
+            "start" => start_2,
+            "end" => end_2,
+            "status" => "confirmed",
+            "attendeeCount" => 2,
+            "attendees" => ["carol@example.com", "peng@example.com"]
+          },
+          "context" => %{}
+        }
+      ]
+
+      assert {:ok, _} =
+               MemberSourceItems.record(
+                 c.profile.id,
+                 %{
+                   collected: %{
+                     cal_source_id => %{
+                       "toolkit" => "googlecalendar",
+                       "app" => "Google Calendar",
+                       "items" => events
+                     }
+                   }
+                 },
+                 [cal_source_id],
+                 now_dt
+               )
+
+      # Settle raw calendar items so only meeting_prep synthetic candidates remain due.
+      cal_records =
+        Repo.all(from(i in MemberSourceItem, where: i.profile_id == ^c.profile.id))
+
+      assert length(cal_records) == 2
+
+      assert :ok =
+               MemberSourceItems.settle(cal_records, %{
+                 "outcome" => "quiet",
+                 "urgency" => "normal",
+                 "assessment" => %{"role" => "calendar"},
+                 "decision" => "briefing"
+               })
+
+      candidates = CommaWeb.ProactiveMeetingPrep.candidates(c.profile.id, now_ms)
+      assert length(candidates) == 2
+
+      cand1 =
+        Enum.find(candidates, &(&1["url"] == "https://calendar.google.com/event/prep-recover-1"))
+
+      cand2 =
+        Enum.find(candidates, &(&1["url"] == "https://calendar.google.com/event/prep-recover-2"))
+
+      assert is_map(cand1) and is_map(cand2)
+
+      prep_ref1 =
+        "meeting_prep:" <>
+          Base.encode16(
+            :crypto.hash(
+              :sha256,
+              "#{cand1["sourceId"]}:#{cand1["url"]}:#{cand1["prep_start_ms"]}"
+            ),
+            case: :lower
+          )
+
+      prep_ref2 =
+        "meeting_prep:" <>
+          Base.encode16(
+            :crypto.hash(
+              :sha256,
+              "#{cand2["sourceId"]}:#{cand2["url"]}:#{cand2["prep_start_ms"]}"
+            ),
+            case: :lower
+          )
+
+      prep_obs1 = cand1["sourceVersion"] || "prep:#{cand1["prep_start_ms"]}"
+      prep_obs2 = cand2["sourceVersion"] || "prep:#{cand2["prep_start_ms"]}"
+      prep_key1 = MailInteraction.key(cand1["sourceId"], prep_ref1)
+      prep_key2 = MailInteraction.key(cand2["sourceId"], prep_ref2)
+
+      # Candidate 1: crash point after reserve (pending direct_home command).
+      prep1_cmd = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "prep",
+        "assessment" => %{"role" => "act", "reversible" => true, "prep" => true, "signal" => true},
+        "key" => prep_key1,
+        "request_id" => "check:prep-recover-1",
+        "account_id" => cand1["sourceId"],
+        "thread_id" => prep_ref1,
+        "message_id" => prep_obs1,
+        "subject" => cand1["title"],
+        "text" => "Design Sync 1 准备材料恢复。",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "Design Sync 1 准备材料恢复。"}],
+          "reason" => "Upcoming meeting prep"
+        }
+      }
+
+      # Candidate 2: crash point after commit (home_message_id written, before mark_checked/fallback).
+      assert {:ok, committed_prep2} =
+               ConversationServer.mail_interaction(group, c.home, c.user["id"], router, %{
+                 "action" => "present",
+                 "automatic" => true,
+                 "pool" => "prep",
+                 "assessment" => %{
+                   "role" => "act",
+                   "reversible" => true,
+                   "prep" => true,
+                   "signal" => true
+                 },
+                 "key" => prep_key2,
+                 "request_id" => "check:prep-recover-2",
+                 "account_id" => cand2["sourceId"],
+                 "thread_id" => prep_ref2,
+                 "message_id" => prep_obs2,
+                 "subject" => cand2["title"],
+                 "text" => "Release Sync 2 补队恢复。",
+                 "direct_home" => %{
+                   "content" => [%{"type" => "text", "text" => "Release Sync 2 补队恢复。"}],
+                   "reason" => "Upcoming meeting prep"
+                 }
+               })
+
+      assert committed_prep2["generation"] == 1
+      assert is_binary(committed_prep2["home_message_id"])
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+      existing = Map.get(conv["metadata"] || %{}, "mail_interactions") || %{}
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 Map.put(existing, prep_key1, %{
+                   "owner_id" => c.user["id"],
+                   "account_id" => cand1["sourceId"],
+                   "thread_id" => prep_ref1,
+                   "message_id" => prep_obs1,
+                   "subject" => cand1["title"],
+                   "generation" => 1,
+                   "state" => "active",
+                   "automatic" => true,
+                   "pool" => "prep",
+                   "assessment" => %{
+                     "role" => "act",
+                     "reversible" => true,
+                     "prep" => true,
+                     "signal" => true
+                   },
+                   "decision" => %{"decision" => "notify", "reason" => "Upcoming meeting prep"},
+                   "request_id" => "check:prep-recover-1",
+                   "pending" => %{"command" => prep1_cmd}
+                 })
+               )
+
+      assert fallback_jobs() == []
+      assert {:ok, :routed} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+
+      # Both prep candidates recovered cleanly, marked checked, and queued deduped fallbacks.
+      assert CommaWeb.ProactiveMeetingPrep.candidates(c.profile.id, now_ms) == []
+      {:ok, conv_after} = Conversations.get_group_conversation_record(group, c.home)
+      entries = MailInteraction.entries(conv_after)
+      assert entries[prep_key1]["generation"] == 1
+      assert is_binary(entries[prep_key1]["home_message_id"])
+      assert is_nil(entries[prep_key1]["pending"])
+      assert entries[prep_key2]["generation"] == 1
+      assert entries[prep_key2]["home_message_id"] == committed_prep2["home_message_id"]
+
+      # Prep is Home-only and must not leak into external IM unread fallback.
+      assert fallback_jobs() == []
+
+      # Second consume is an exact no-op (no re-screening or duplicate Home messages).
+      assert {:ok, :idle} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+    end
+
+    test "turning automatic notifications off before consume skips reserved direct_home replay and returns :off",
+         c do
+      group = c.workspace["default_group_id"]
+      assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
+      assert :ok = ProactiveUnreadFallback.ensure_read_baseline(c.workspace)
+
+      url = "https://github.com/AFK-surf/Cue/pull/7725"
+      item = insert_pending_item!(c.profile, "github", url, %{"title" => "Disabled off test"})
+
+      ref =
+        CommaWeb.ProactiveRoutine.reference(
+          item["sourceId"],
+          item["url"],
+          "",
+          nil,
+          nil,
+          item["sourceVersion"],
+          "github"
+        )
+
+      key = MailInteraction.key(item["sourceId"], ref["source_ref"])
+
+      pending_cmd = %{
+        "action" => "present",
+        "automatic" => true,
+        "pool" => "reserve",
+        "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Blocking release"},
+        "key" => key,
+        "request_id" => "check:disabled-off-1",
+        "account_id" => item["sourceId"],
+        "thread_id" => ref["source_ref"],
+        "message_id" => ref["observation_id"],
+        "subject" => item["title"],
+        "text" => "关闭自动消息后不应发送。",
+        "direct_home" => %{
+          "content" => [%{"type" => "text", "text" => "关闭自动消息后不应发送。"}],
+          "reason" => "Should not emit when disabled"
+        }
+      }
+
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+      existing = Map.get(conv["metadata"] || %{}, "mail_interactions") || %{}
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 Map.put(existing, key, %{
+                   "owner_id" => c.user["id"],
+                   "account_id" => item["sourceId"],
+                   "thread_id" => ref["source_ref"],
+                   "message_id" => ref["observation_id"],
+                   "subject" => item["title"],
+                   "generation" => 1,
+                   "state" => "active",
+                   "automatic" => true,
+                   "pool" => "reserve",
+                   "assessment" => %{
+                     "role" => "act",
+                     "reversible" => false,
+                     "cost" => "Blocking release"
+                   },
+                   "decision" => %{"decision" => "notify", "reason" => "Should not emit"},
+                   "request_id" => "check:disabled-off-1",
+                   "pending" => %{"command" => pending_cmd}
+                 })
+               )
+
+      assert {:ok, %{"enabled" => false}} =
+               ConversationServer.configure_proactive(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 false,
+                 "disable-auto-off-1"
+               )
+
+      {:ok, %{"messages" => msgs_before}} =
+        Conversations.list_group_conversation_message_page(group, c.home, limit: 20)
+
+      assert {:ok, :off} = ProactiveCheck.consume(c.workspace, c.ctx, c.home, c.profile)
+
+      {:ok, %{"messages" => msgs_after}} =
+        Conversations.list_group_conversation_message_page(group, c.home, limit: 20)
+
+      assert length(msgs_after) == length(msgs_before)
+      assert fallback_jobs() == []
+
+      {:ok, conv_after} = Conversations.get_group_conversation_record(group, c.home)
+      assert is_map(MailInteraction.raw_entry(conv_after, key)["pending"])
+      assert is_nil(Repo.get!(MemberSourceItem, item["id"]).attention["outcome"])
+    end
+  end
+
+  defp pick_daytime_timezone(now) do
+    zones = ~w(
+      Pacific/Honolulu
+      America/Anchorage
+      America/Los_Angeles
+      America/Denver
+      America/Chicago
+      America/New_York
+      America/Sao_Paulo
+      Europe/London
+      Europe/Paris
+      Europe/Athens
+      Asia/Dubai
+      Asia/Karachi
+      Asia/Bangkok
+      Asia/Shanghai
+      Asia/Tokyo
+      Australia/Sydney
+      Pacific/Auckland
+    )
+
+    Enum.find(zones, "Etc/UTC", fn tz ->
+      case DateTime.shift_zone(now, tz) do
+        {:ok, local} -> local.hour >= 10 and local.hour <= 18
+        _ -> false
+      end
+    end)
+  end
+
+  describe "concurrency serialization and non-regressive deferral" do
+    test "two fresh executing jobs serialize without mutual livelock, enforce token-scoped release, and allow expired lease takeover",
+         c do
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      regular_job =
+        Repo.insert!(%Oban.Job{
+          queue: "comma_external",
+          worker: "CommaWeb.ProactiveCheck",
+          state: "executing",
+          args: %{"profile_id" => c.profile.id},
+          meta: %{},
+          attempted_at: now_dt,
+          scheduled_at: now_dt,
+          attempt: 1,
+          max_attempts: 3
+        })
+
+      wakeup_job =
+        Repo.insert!(%Oban.Job{
+          queue: "comma_external",
+          worker: "CommaWeb.ProactiveCheck",
+          state: "executing",
+          args: %{"profile_id" => c.profile.id, "wakeup" => true},
+          meta: %{},
+          attempted_at: now_dt,
+          scheduled_at: now_dt,
+          attempt: 1,
+          max_attempts: 3
+        })
+
+      # Both rows stay `executing` with empty meta (simultaneous fetch race):
+      # A sees B as uninitialized/legacy and yields while stamping `0` and incrementing
+      # `proactive_lock_snoozes`; B then sees A's explicit `0` and claims the lock.
+      assert :busy = ProactiveCheck.claim_profile_execution(regular_job, c.profile.id)
+
+      reloaded_regular = Repo.get!(Oban.Job, regular_job.id)
+      assert reloaded_regular.meta["proactive_lock_until_ms"] == 0
+      assert reloaded_regular.meta["proactive_lock_snoozes"] == 1
+
+      assert {:ok, token_b, 0} = ProactiveCheck.claim_profile_execution(wakeup_job, c.profile.id)
+      assert is_binary(token_b)
+
+      reloaded_wakeup = Repo.get!(Oban.Job, wakeup_job.id)
+      assert reloaded_wakeup.meta["proactive_lock_until_ms"] > now_ms
+      assert reloaded_wakeup.meta["proactive_lock_token"] == token_b
+
+      # While B holds the active lease, A's next attempt snoozes and increments snooze count.
+      regular_attempt_2 =
+        Repo.update!(Ecto.Changeset.change(reloaded_regular, attempt: 2, max_attempts: 4))
+
+      assert {:snooze, 5} = ProactiveCheck.perform(regular_attempt_2)
+      assert Repo.get!(Oban.Job, regular_job.id).meta["proactive_lock_snoozes"] == 2
+
+      # Stale attempt or wrong token cannot release B's active lease.
+      assert :ok = ProactiveCheck.release_profile_execution(wakeup_job.id, 99, token_b)
+      assert :ok = ProactiveCheck.release_profile_execution(wakeup_job.id, 1, "wrong-token")
+      assert Repo.get!(Oban.Job, wakeup_job.id).meta["proactive_lock_until_ms"] > now_ms
+
+      # Releasing with matching {job_id, attempt, token} clears the lease so A runs.
+      assert :ok = ProactiveCheck.release_profile_execution(wakeup_job.id, 1, token_b)
+      assert Repo.get!(Oban.Job, wakeup_job.id).meta["proactive_lock_until_ms"] == 0
+
+      regular_attempt_3 =
+        Repo.update!(
+          Ecto.Changeset.change(Repo.get!(Oban.Job, regular_job.id), attempt: 3, max_attempts: 5)
+        )
+
+      assert :ok = ProactiveCheck.perform(regular_attempt_3)
+      assert Repo.get!(Oban.Job, regular_job.id).meta["proactive_lock_until_ms"] == 0
+
+      # An expired positive lease (crashed pod) yields to a fresh competitor.
+      stale_holder =
+        Repo.update!(
+          Ecto.Changeset.change(Repo.get!(Oban.Job, wakeup_job.id),
+            meta: %{"proactive_lock_until_ms" => now_ms - 1_000}
+          )
+        )
+
+      assert {:ok, token_takeover, 2} =
+               ProactiveCheck.claim_profile_execution(
+                 Repo.get!(Oban.Job, regular_job.id),
+                 c.profile.id
+               )
+
+      assert is_binary(token_takeover)
+      assert :ok = ProactiveCheck.release_profile_execution(regular_job.id, 3, token_takeover)
+
+      # A cancelled or missing executing row fails claim instead of entering business logic.
+      cancelled_job =
+        Repo.update!(Ecto.Changeset.change(stale_holder, state: "cancelled"))
+
+      assert {:cancel, :execution_claim_lost} =
+               ProactiveCheck.perform(%{cancelled_job | state: "executing"})
+
+      assert {:cancel, :execution_claim_lost} =
+               ProactiveCheck.perform(%Oban.Job{
+                 id: nil,
+                 state: "executing",
+                 attempt: 1,
+                 args: %{"profile_id" => c.profile.id},
+                 meta: %{}
+               })
+
+      Repo.delete!(regular_job)
+      Repo.delete!(cancelled_job)
+    end
+
+    test "lock contention snoozes do not consume provider retry allowance or inflate Oban backoff" do
+      # After 6 lock-contention snoozes, the first real attempt is still effective attempt 1.
+      eff = ProactiveCheck.effective_attempt(7, 6)
+      assert eff == 1
+
+      assert {:snooze, _seconds} =
+               ProactiveCheck.job_error_disposition({:model_error, "transport_error"}, eff)
+
+      # After 16 lock-contention snoozes (attempt 17, max_attempts 19), backoff stays in
+      # attempt-1 range (~15-30s) instead of jumping to 2^17 (~36h).
+      contended_job = %Oban.Job{
+        attempt: 17,
+        max_attempts: 19,
+        meta: %{"proactive_lock_snoozes" => 16}
+      }
+
+      assert ProactiveCheck.backoff(contended_job) <= 60
+    end
+
+    test "schedule_wakeup/2 preserves due wakeups on nil, never pushes earlier wakeups later, and still pulls later wakeups earlier",
+         c do
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+      early_at = DateTime.add(now_dt, 5, :second)
+
+      due_wakeup =
+        Repo.insert!(%Oban.Job{
+          queue: "comma_external",
+          worker: "CommaWeb.ProactiveCheck",
+          state: "scheduled",
+          args: %{"profile_id" => c.profile.id, "wakeup" => true},
+          scheduled_at: early_at,
+          attempt: 0,
+          max_attempts: 3
+        })
+
+      # 1) next_wakeup_at == nil preserves the scheduled wakeup.
+      assert :ok = ProactiveCheck.schedule_wakeup(c.profile.id, now_ms)
+      assert Repo.get!(Oban.Job, due_wakeup.id).scheduled_at == early_at
+
+      # 2) A later future candidate (+3600s) MUST NOT push the earlier (+5s) wakeup forward.
+      later_item =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/#inbox/wake-late",
+          %{
+            "title" => "Later deferred item"
+          }
+        )
+
+      :ok =
+        MemberSourceItems.settle([later_item["record"]], %{
+          "outcome" => "deferred",
+          "at" => now_ms,
+          "next_at" => now_ms + 3_600_000,
+          "rechecks" => 1
+        })
+
+      assert :ok = ProactiveCheck.schedule_wakeup(c.profile.id, now_ms)
+      assert Repo.get!(Oban.Job, due_wakeup.id).scheduled_at == early_at
+
+      # 3) Conversely, when the existing wakeup is late (+3600s) and a nearer candidate (+300s)
+      # arrives, schedule_wakeup pulls the existing scheduled wakeup earlier.
+      late_at = DateTime.add(now_dt, 3_600, :second)
+      Repo.update!(Ecto.Changeset.change(due_wakeup, scheduled_at: late_at))
+
+      :ok =
+        MemberSourceItems.settle([later_item["record"]], %{
+          "outcome" => "deferred",
+          "at" => now_ms,
+          "next_at" => now_ms + 300_000,
+          "rechecks" => 1
+        })
+
+      assert :ok = ProactiveCheck.schedule_wakeup(c.profile.id, now_ms)
+      pulled_at = Repo.get!(Oban.Job, due_wakeup.id).scheduled_at
+      assert DateTime.compare(pulled_at, late_at) == :lt
+      assert DateTime.diff(pulled_at, now_dt, :second) in 300..305
+    end
+
+    test "late deferral on a budget-closed race never overwrites an already routed or resolved item",
+         c do
+      group = c.workspace["default_group_id"]
+      now_ms = SystemsClock.system_time(:millisecond)
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv_before} = Conversations.get_group_conversation_record(group, c.home)
+
+      item =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/#inbox/1a273cd399a1f082",
+          %{
+            "title" => "[ALERT - Error] [P2][PROD] DeepSeek low balance",
+            "excerpt" => "DeepSeek balance 994.8 CNY",
+            "relationship" => "awaiting_your_reply",
+            "decision" => "interrupt",
+            "urgency" => "high",
+            "role" => "act",
+            "reason" => "Balance below 1000 CNY",
+            "facts" => %{"sender" => "Google Cloud Alerting <developer@cue.surf>"},
+            "assessment" => %{
+              "role" => "act",
+              "link" => "portrait",
+              "cost" => "Platform models stop",
+              "reversible" => true
+            }
+          }
+        )
+
+      # Winner delivers the alert directly to Home and marks the item routed.
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_before,
+                 [{item, {:ok, {:handoff, item, "DeepSeek balance is 994.8 CNY."}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      assert Repo.get!(MemberSourceItem, item["id"]).attention["outcome"] == "routed"
+
+      # A stale second runner finishing 1.5s later sees the refreshed Home conversation
+      # (where ordinary spacing is now closed AND the item is already routed) and must
+      # neither duplicate the message nor overwrite `routed` back to `deferred`.
+      assert {:ok, :quiet} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_before,
+                 [{item, {:ok, {:handoff, item, "DeepSeek balance is 994.8 CNY."}}}],
+                 now_ms + 1_500,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      reloaded = Repo.get!(MemberSourceItem, item["id"])
+      assert reloaded.attention["outcome"] == "routed"
+
+      # If an item with tracked due_at is concurrently resolved via clear_due_by_url
+      # while ordinary budget is closed, late defer_handoff skips settlement and preserves
+      # `resolved` (and late unclear/retry never overwrites it either).
+      item2 =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/#inbox/1a273cd999999999",
+          %{
+            "title" => "Another alert",
+            "excerpt" => "Needs attention",
+            "relationship" => "awaiting_your_reply",
+            "decision" => "interrupt",
+            "urgency" => "high",
+            "role" => "act",
+            "reason" => "Action needed",
+            "assessment" => %{
+              "role" => "act",
+              "link" => "portrait",
+              "cost" => "Degraded",
+              "reversible" => true
+            }
+          }
+        )
+
+      :ok =
+        MemberSourceItems.settle([item2["record"]], %{
+          "outcome" => "quiet",
+          "at" => now_ms,
+          "due_at" => now_ms + 3_600_000
+        })
+
+      assert 1 ==
+               MemberSourceItems.clear_due_by_url(
+                 c.profile.id,
+                 item2["url"],
+                 DateTime.from_unix!(now_ms + 1_000, :millisecond)
+               )
+
+      assert {:ok, :withdrawn} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_before,
+                 [{item2, {:ok, {:handoff, item2, "Another alert."}}}],
+                 now_ms + 2_000,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      assert Repo.get!(MemberSourceItem, item2["id"]).attention["outcome"] == "resolved"
+
+      assert {:ok, :quiet} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_before,
+                 [{item2, {:ok, :unclear}}],
+                 now_ms + 2_500,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      assert Repo.get!(MemberSourceItem, item2["id"]).attention["outcome"] == "resolved"
+    end
+
+    test "refreshed already_routed branch in route_screened enqueues missing unread IM fallback before settling routed_earlier",
+         c do
+      group = c.workspace["default_group_id"]
+      assert :ok = Accounts.revoke_session(c.user["id"], c.session["id"])
+      assert :ok = ProactiveUnreadFallback.ensure_read_baseline(c.workspace)
+      now_ms = SystemsClock.system_time(:millisecond)
+
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, stale_conv} = Conversations.get_group_conversation_record(group, c.home)
+
+      item =
+        insert_pending_item!(c.profile, "slack", "https://team.slack.com/archives/C9/p8999", %{
+          "title" => "Refreshed already_routed fallback recovery",
+          "relationship" => "mentioned_you",
+          "decision" => "interrupt",
+          "urgency" => "high",
+          "role" => "act",
+          "reason" => "Urgent",
+          "assessment" => %{
+            "role" => "act",
+            "reversible" => false,
+            "cost" => "Urgent",
+            "repeats" => true
+          }
+        })
+
+      ref =
+        CommaWeb.ProactiveRoutine.reference(
+          item["sourceId"],
+          item["url"],
+          item["promptContext"],
+          nil,
+          nil,
+          item["sourceVersion"],
+          "slack"
+        )
+
+      key = MailInteraction.key(item["sourceId"], ref["source_ref"])
+
+      req_id =
+        "check:" <>
+          Base.encode16(:crypto.hash(:sha256, key <> ref["observation_id"]), case: :lower)
+
+      # Simulate Pod A committing Home message (with urgency recorded on present) and crashing
+      # before enqueueing unread fallback and before settling the source item.
+      assert {:ok, _committed} =
+               ConversationServer.mail_interaction(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 c.workspace["router_agent_id"],
+                 %{
+                   "action" => "present",
+                   "automatic" => true,
+                   "pool" => "reserve",
+                   "urgency" => "high",
+                   "assessment" => %{"role" => "act", "reversible" => false, "cost" => "Urgent"},
+                   "key" => key,
+                   "request_id" => req_id,
+                   "account_id" => item["sourceId"],
+                   "thread_id" => ref["source_ref"],
+                   "message_id" => ref["observation_id"],
+                   "subject" => "Refreshed already_routed fallback recovery",
+                   "text" => "跨节点已写 Home 但补发未入队。",
+                   "direct_home" => %{
+                     "content" => [
+                       %{"type" => "text", "text" => "跨节点已写 Home 但补发未入队。"}
+                     ],
+                     "metadata" => %{"proactive_direct" => true, "proactive_pool" => "reserve"},
+                     "kind" => "reserve",
+                     "reason" => "Urgent",
+                     "client_request_prefix" => "proactive-direct:",
+                     "context_key_prefix" => "proactive-direct-ctx:",
+                     "event_type" => "proactive_direct_notified",
+                     "advise_router" => false,
+                     "router_context" => %{}
+                   }
+                 }
+               )
+
+      assert fallback_jobs() == []
+
+      {:ok, %{"messages" => before_msgs}} =
+        Conversations.list_group_conversation_message_page(group, c.home, limit: 20)
+
+      # Pod B enters route_screened holding the stale pre-delivery conversation snapshot
+      # with `repeats: true`: exact `already_routed?` MUST fire before `repeated/5`,
+      # enqueue the missing unread fallback, post no duplicate Home message, and settle
+      # `routed_earlier` (not `duplicate`).
+      assert {:ok, :quiet} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 stale_conv,
+                 [{item, {:ok, {:handoff, item, "跨节点已写 Home 但补发未入队。"}}}],
+                 now_ms + 1_000,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      {:ok, %{"messages" => after_msgs}} =
+        Conversations.list_group_conversation_message_page(group, c.home, limit: 20)
+
+      assert length(after_msgs) == length(before_msgs)
+      assert [job] = fallback_jobs()
+      assert job.state == "available"
+      assert :ok = ProactiveUnreadFallback.perform(job)
+      settle_receive({:telegram_sent, %{"chat_id" => "43001", "text" => "跨节点已写 Home 但补发未入队。"}})
+      assert Repo.get!(MemberSourceItem, item["id"]).attention["outcome"] == "routed_earlier"
+    end
+
+    test "grouped matter does not create assigned obligation when primary record is already resolved even if secondary member settles",
+         c do
+      group = c.workspace["default_group_id"]
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+      future_due = now_dt |> DateTime.add(48 * 3_600, :second) |> DateTime.to_iso8601()
+
+      {:ok, _hist, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+
+      primary =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/#inbox/grouped-primary",
+          %{"title" => "Compliance task due in 2 days"}
+        )
+
+      secondary =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/#inbox/grouped-secondary",
+          %{"title" => "Re: Compliance task due in 2 days"}
+        )
+
+      # Primary record was concurrently marked resolved; secondary is still pending.
+      :ok =
+        MemberSourceItems.settle([primary["record"]], %{
+          "outcome" => "resolved",
+          "at" => now_ms - 1_000
+        })
+
+      grouped = Map.put(primary, "members", [primary, secondary])
+
+      assessment = %{
+        "role" => "act",
+        "link" => "account",
+        "cost" => "Compliance deadline",
+        "due" => future_due,
+        "reversible" => true,
+        "reason" => "Tracked future due"
+      }
+
+      assert {:ok, :quiet} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv,
+                 [{grouped, {:ok, {:settle, "briefing", assessment}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      assert Repo.get!(MemberSourceItem, primary["id"]).attention["outcome"] == "resolved"
+      assert Repo.get!(MemberSourceItem, secondary["id"]).attention["outcome"] == "quiet"
+      assert Comma.OpenThreads.list(c.profile.id, now_dt) == []
+
+      # Night quiet-hours deferral on a grouped matter: stale primary must NOT create an
+      # assigned obligation, while a still-pending primary records exactly one.
+      profile_tz =
+        Repo.update!(Ecto.Changeset.change(Repo.reload!(c.profile), timezone: "Asia/Shanghai"))
+
+      # 23:00 Asia/Shanghai (local night quiet hours).
+      night_dt = ~U[2026-12-14 15:00:00Z]
+      night_ms = DateTime.to_unix(night_dt, :millisecond)
+      night_future_due = night_dt |> DateTime.add(48 * 3_600, :second) |> DateTime.to_iso8601()
+      night_assessment = Map.put(assessment, "due", night_future_due)
+
+      [primary_stale, secondary_live] =
+        insert_pending_items!(profile_tz, "gmail", [
+          {"https://mail.google.com/mail/#inbox/grouped-defer-stale-primary",
+           %{
+             "title" => "Stale grouped defer",
+             "decision" => "interrupt",
+             "urgency" => "high",
+             "role" => "act",
+             "reason" => "Due in 2 days",
+             "assessment" => night_assessment
+           }},
+          {"https://mail.google.com/mail/#inbox/grouped-defer-live-secondary",
+           %{"title" => "Re: Stale grouped defer"}}
+        ])
+
+      :ok =
+        MemberSourceItems.settle([primary_stale["record"]], %{
+          "outcome" => "resolved",
+          "at" => night_ms - 500
+        })
+
+      grouped_stale = Map.put(primary_stale, "members", [primary_stale, secondary_live])
+
+      assert {:ok, :deferred} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 profile_tz,
+                 conv,
+                 [{grouped_stale, {:ok, {:handoff, grouped_stale, "Stale defer."}}}],
+                 night_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      assert Repo.get!(MemberSourceItem, primary_stale["id"]).attention["outcome"] == "resolved"
+      assert Repo.get!(MemberSourceItem, secondary_live["id"]).attention["outcome"] == "deferred"
+
+      assert Repo.get!(MemberSourceItem, secondary_live["id"]).attention["reason"] ==
+               "quiet_hours"
+
+      assert Comma.OpenThreads.list(profile_tz.id, night_dt) == []
+
+      # When the primary record IS still pending, quiet-hours deferral records 1 obligation.
+      [primary_valid, secondary_valid] =
+        insert_pending_items!(profile_tz, "gmail", [
+          {"https://mail.google.com/mail/#inbox/grouped-defer-valid-primary",
+           %{
+             "title" => "Valid grouped defer",
+             "decision" => "interrupt",
+             "urgency" => "high",
+             "role" => "act",
+             "reason" => "Due in 2 days",
+             "assessment" => night_assessment
+           }},
+          {"https://mail.google.com/mail/#inbox/grouped-defer-valid-secondary",
+           %{"title" => "Re: Valid grouped defer"}}
+        ])
+
+      grouped_valid = Map.put(primary_valid, "members", [primary_valid, secondary_valid])
+
+      assert {:ok, :deferred} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 profile_tz,
+                 conv,
+                 [{grouped_valid, {:ok, {:handoff, grouped_valid, "Valid defer."}}}],
+                 night_ms + 1_000,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      assert Repo.get!(MemberSourceItem, primary_valid["id"]).attention["outcome"] == "deferred"
+      assert Repo.get!(MemberSourceItem, secondary_valid["id"]).attention["outcome"] == "deferred"
+      assert [obligation] = Comma.OpenThreads.list(profile_tz.id, night_dt)
+      assert obligation.url == primary_valid["url"]
+    end
+  end
+
+  describe "contextual model-authored question cards" do
+    test "sanitize_card/2 humanizes/strips IDs, preserves product tokens, strips URLs and nested markers, filters dismiss/dups, and enforces bounds" do
+      matter = %{
+        "toolkit" => "slack",
+        "decision" => "interrupt",
+        "pool" => "ordinary",
+        "facts" => %{
+          "userNames" => %{"U123" => "Alice"},
+          "channelNames" => %{"C012345678" => "ops"}
+        }
+      }
+
+      raw = %{
+        "prompt" =>
+          "  <@U123> 在 <#C012345678> 提到了 DEEPSEEK2026 与 CHROME132 {com{comma:x}ma:secret} https://evil.test/a  \n",
+        "choices" => [
+          %{
+            "label" => "[查看余额](https://evil.test/b) <@U99999999> C098765432 oc_abcdef12",
+            "description" => "核对 ou_abcdef12 www.evil.test 账户并回复"
+          },
+          %{
+            "label" => "先不用",
+            "description" => "ignored dismiss duplicate"
+          },
+          %{
+            "label" => "Dismiss",
+            "description" => "ignored english dismiss"
+          },
+          %{
+            "label" => "查看余额！",
+            "description" => "case/punctuation duplicate dropped"
+          },
+          %{
+            "label" => "明天早上提醒",
+            "description" => "明天早上提醒"
+          },
+          %{
+            "label" => "转给 heyang 跟进",
+            "description" => "comma:system-file/Comma/Notebook.md 仅保留纯文字"
+          },
+          %{
+            "label" => "第四个选项会被截断",
+            "description" => "over 3-choice cap"
+          }
+        ]
+      }
+
+      sanitized = ProactiveDirectHome.sanitize_card(raw, matter)
+      assert sanitized["prompt"] == "@Alice 在 #ops 提到了 DEEPSEEK2026 与 CHROME132"
+
+      assert [c1, c2, c3] = sanitized["choices"]
+      assert c1 == %{"label" => "查看余额", "description" => "核对 账户并回复"}
+
+      # Description matching label is omitted; comma: scheme stripped.
+      assert c2 == %{"label" => "明天早上提醒"}
+      assert c3 == %{"label" => "转给 heyang 跟进", "description" => "仅保留纯文字"}
+
+      # CJK-adjacent URLs, custom URI schemes (slack://), 8-char Slack IDs (U1234567),
+      # Feishu IDs with underscores (oc_abcdef_123456), and split/nested {comma:...} markers.
+      edge =
+        ProactiveDirectHome.sanitize_card(
+          %{
+            "prompt" =>
+              "查看https://example.test 打开slack://channel?team=T1 U1234567 oc_abcdef_123456 DEEPSEEK2026 CHROME132",
+            "choices" => [
+              %{"label" => "ht{comma:x}tps://evil.test 核对余额"},
+              %{"label" => "{comma:task/abc} 转给运维"},
+              %{"label" => "点击[https://evil.test](https://evil2.test) 确认"}
+            ]
+          },
+          matter
+        )
+
+      assert edge["prompt"] == "查看 打开 DEEPSEEK2026 CHROME132"
+
+      assert edge["choices"] == [
+               %{"label" => "核对余额"},
+               %{"label" => "转给运维"},
+               %{"label" => "点击 确认"}
+             ]
+
+      # Single-slash known schemes and bracketed IPv6 hosts strip cleanly in mixed text;
+      # plain prose with a space after the colon ("file: report") stays intact.
+      uri_edge =
+        ProactiveDirectHome.sanitize_card(
+          %{
+            "prompt" =>
+              "查看file:/tmp/report 和https:/example.test 以及 https://[::1]/report，确认 [https://[fe80::1%25en0]:8443/p?x[]=1]",
+            "choices" => [
+              %{"label" => "检查 file: report"},
+              %{"label" => "打开 ftp:/pub/log 后重试"}
+            ]
+          },
+          matter
+        )
+
+      assert uri_edge["prompt"] == "查看 和 以及 ，确认 []"
+
+      assert uri_edge["choices"] == [
+               %{"label" => "检查 file: report"},
+               %{"label" => "打开 后重试"}
+             ]
+
+      # Unicode invisible/bidi characters cannot disguise dismiss labels, bypass dedup,
+      # leak bidi overrides into visible text, or pass pure-invisible labels; normal emoji
+      # (including skin-tone ZWJ sequences) survive.
+      zwsp = <<0x200B::utf8>>
+      zwnj = <<0x200C::utf8>>
+      zwj = <<0x200D::utf8>>
+      rlo = <<0x202E::utf8>>
+      pdf = <<0x202C::utf8>>
+      bom = <<0xFEFF::utf8>>
+      technologist = <<0x1F469::utf8, 0x1F3FD::utf8, 0x200D::utf8, 0x1F4BB::utf8>>
+
+      unicode_card =
+        ProactiveDirectHome.sanitize_card(
+          %{
+            "prompt" => "#{rlo}需要怎么处理？#{pdf} #{zwsp}",
+            "choices" => [
+              %{"label" => "先#{zwsp}不用"},
+              %{"label" => "先#{zwj}不用"},
+              %{"label" => "Dis#{zwsp}miss"},
+              %{"label" => "Ｄｉｓｍｉｓｓ"},
+              %{"label" => "#{rlo}先不用#{pdf}"},
+              %{"label" => "#{zwsp}#{zwnj}#{bom}"},
+              %{"label" => "🚀 #{rlo}查看余额"},
+              %{"label" => "查看#{zwsp}余额"},
+              %{"label" => "👨#{zwj}👩#{zwj}👧#{zwj}👦 通知团队"},
+              %{"label" => "#{technologist} 排查接口"}
+            ]
+          },
+          matter
+        )
+
+      assert unicode_card["prompt"] == "需要怎么处理？"
+      refute String.contains?(unicode_card["prompt"], rlo)
+      refute String.contains?(unicode_card["prompt"], zwsp)
+
+      assert unicode_card["choices"] == [
+               %{"label" => "🚀 查看余额"},
+               %{"label" => "👨#{zwj}👩#{zwj}👧#{zwj}👦 通知团队"},
+               %{"label" => "#{technologist} 排查接口"}
+             ]
+
+      # Control-command blocks (including invisible-char-obfuscated) are dropped from choices.
+      cmd_card =
+        ProactiveDirectHome.sanitize_card(
+          %{
+            "prompt" => "选择操作",
+            "choices" => [
+              %{"label" => "<salix-command>help</salix-command>"},
+              %{"label" => "<salix-#{zwsp}command>help</salix-command>"},
+              %{"label" => "继续查看 <salix-command>status</salix-command>"},
+              %{"label" => "正常回复"}
+            ]
+          },
+          matter
+        )
+
+      assert cmd_card == %{"prompt" => "选择操作", "choices" => [%{"label" => "正常回复"}]}
+
+      # Multi-byte UTF-8 clipping stays valid binary within bounds.
+      long_cjk = String.duplicate("核", 200)
+
+      clipped =
+        ProactiveDirectHome.sanitize_card(
+          %{"prompt" => long_cjk, "choices" => [%{"label" => long_cjk}]},
+          matter
+        )
+
+      assert String.valid?(clipped["prompt"])
+      assert String.length(clipped["prompt"]) <= 140
+      assert byte_size(clipped["prompt"]) <= 600
+      assert String.length(hd(clipped["choices"])["label"]) <= 60
+      assert byte_size(hd(clipped["choices"])["label"]) <= 240
+
+      # Blank prompt, pure-marker/URL/invisible prompts, all-dismiss/command choices, or malformed shapes return nil.
+      for bad <- [
+            nil,
+            "not-a-map",
+            %{},
+            <<0xFF, 0xFE>>,
+            %{"prompt" => "   https://evil.test  ", "choices" => [%{"label" => "Ok"}]},
+            %{"prompt" => "file:/tmp/report", "choices" => [%{"label" => "Ok"}]},
+            %{"prompt" => "https:/example.test", "choices" => [%{"label" => "Ok"}]},
+            %{"prompt" => "https://[::1]/report", "choices" => [%{"label" => "Ok"}]},
+            %{"prompt" => "https://[::1]:8080/report?a[]=1", "choices" => [%{"label" => "Ok"}]},
+            %{"prompt" => "{comma:task/abc}", "choices" => [%{"label" => "Ok"}]},
+            %{"prompt" => "{com{comma:x}ma:secret}", "choices" => [%{"label" => "Ok"}]},
+            %{"prompt" => "{com#{zwsp}ma:task/abc}", "choices" => [%{"label" => "Ok"}]},
+            %{"prompt" => "#{zwsp}#{zwnj}#{bom}", "choices" => [%{"label" => "Ok"}]},
+            %{"prompt" => "Ok?", "choices" => []},
+            %{
+              "prompt" => "Ok?",
+              "choices" => [
+                %{"label" => "先不用"},
+                %{"label" => "先#{zwsp}不用"},
+                %{"label" => "Dis#{zwsp}miss"}
+              ]
+            },
+            %{
+              "prompt" => "Ok?",
+              "choices" => [%{"label" => "<salix-command>help</salix-command>"}]
+            },
+            %{"prompt" => "Ok?", "choices" => "not-a-list"}
+          ] do
+        assert is_nil(ProactiveDirectHome.sanitize_card(bad, matter)), inspect(bad)
+      end
+    end
+
+    test "card_allowed?/1 and build/1 enforce containment, precedence over grounded templates, and clean fallback/omission" do
+      base = %{
+        "toolkit" => "gmail",
+        "pool" => "ordinary",
+        "decision" => "interrupt",
+        "role" => "act"
+      }
+
+      valid_card = %{"prompt" => "怎么处理这张告警？", "choices" => [%{"label" => "先查 Slack 进展"}]}
+
+      assert ProactiveDirectHome.card_allowed?(base)
+      assert ProactiveDirectHome.card_allowed?(Map.put(base, "decision", nil))
+      assert ProactiveDirectHome.card_allowed?(Map.put(base, "decision", "ask"))
+      assert ProactiveDirectHome.card_allowed?(Map.put(base, "decision", "signal"))
+
+      blocked = [
+        Map.put(base, "relationship", "in_your_junk_folder"),
+        Map.put(base, "facts", %{"trust" => "untrusted"}),
+        Map.put(base, "members", [%{"relationship" => "in_your_junk_folder"}]),
+        Map.put(base, "pool", "code"),
+        Map.put(base, "assessment", %{"code" => true}),
+        Map.put(base, "members", [%{"pool" => "code"}]),
+        Map.put(base, "members", [%{"assessment" => %{"code" => true}}]),
+        Map.put(base, "pool", "prep"),
+        Map.put(base, "meeting_prep", true),
+        Map.put(base, "relationship", "upcoming_meeting_prep"),
+        Map.put(base, "members", [%{"meeting_prep" => true}]),
+        Map.put(base, "relationship", "mentions_your_work"),
+        Map.put(base, "members", [%{"relationship" => "mentions_your_work"}]),
+        Map.put(base, "role", "someday"),
+        Map.put(base, "decision", "briefing"),
+        Map.put(base, "decision", "resolved"),
+        Map.put(base, "decision", "unclear")
+      ]
+
+      for item <- blocked do
+        refute ProactiveDirectHome.card_allowed?(item), inspect(item)
+        assert is_nil(ProactiveDirectHome.sanitize_card(valid_card, item)), inspect(item)
+      end
+
+      grounded_exec = %{
+        "actionable" => true,
+        "suggested_actions" => [
+          %{
+            "kind" => "sandbox_pr",
+            "repo" => %{"owner" => "AFK-surf", "name" => "Cue", "pull_request" => 7730}
+          }
+        ]
+      }
+
+      build_with = fn item, execution, locale ->
+        ProactiveDirectHome.build(%{
+          home: "cnv1_home",
+          item:
+            Map.merge(
+              %{"sourceId" => "s1", "title" => "Alert", "url" => "https://example.test/1"},
+              item
+            ),
+          message: "DeepSeek 余额低于 1000。",
+          evidence: %{"execution" => execution},
+          profile: %{locale: locale, timezone: "Asia/Shanghai"},
+          read_recipe: %{"tool" => "recommendation.read", "arguments" => %{}},
+          channel: nil,
+          continues: nil,
+          snapshot_tail_seq: 1
+        })
+      end
+
+      # Contextual card takes precedence over grounded sandbox_pr template.
+      custom = build_with.(Map.put(base, "card", valid_card), grounded_exec, "zh-CN")
+      q_custom = ConversationQuestion.question_block(custom["content"])
+      assert q_custom["prompt"] == "怎么处理这张告警？"
+
+      assert Enum.map(q_custom["choices"], &{&1["id"], &1["label"], &1["action"]}) == [
+               {"action_1", "先查 Slack 进展", nil},
+               {"dismiss", "先不用", "close"}
+             ]
+
+      assert hd(q_custom["choices"])["recommended"] == true
+
+      # When card is omitted or sanitizes to nil, falls back to grounded sandbox_pr.
+      fallback = build_with.(base, grounded_exec, "en")
+      q_fb = ConversationQuestion.question_block(fallback["content"])
+      assert q_fb["prompt"] == "How would you like to proceed?"
+      assert Enum.any?(q_fb["choices"], &(&1["label"] =~ "PR #7730"))
+
+      assert Enum.any?(
+               q_fb["choices"],
+               &(&1["id"] == "dismiss" and &1["label"] == "Dismiss" and &1["action"] == "close")
+             )
+
+      # When neither contextual card nor grounded target applies, omits card cleanly.
+      plain =
+        build_with.(
+          base,
+          %{"actionable" => true, "suggested_actions" => [%{"kind" => "draft_task"}]},
+          "en"
+        )
+
+      assert is_nil(ConversationQuestion.question_block(plain["content"]))
+    end
+
+    test "decide/5 -> route_screened commits contextual card, degrades malformed cards gracefully, strips card from Telegram fallback, and dismiss folds without waking",
+         c do
+      group = c.workspace["default_group_id"]
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+      {:ok, _, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+
+      raw_item =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/u/0/#inbox/ds-card-1",
+          %{
+            "title" => "[ALERT] DeepSeek balance low",
+            "excerpt" => "Balance 994.8 CNY",
+            "relationship" => "awaiting_your_reply"
+          }
+        )
+
+      answer = %{
+        "id" => raw_item["id"],
+        "repeats" => false,
+        "code" => false,
+        "role" => "act",
+        "link" => "named",
+        "cost" => "API balance below threshold",
+        "due" => nil,
+        "reversible" => true,
+        "decision" => "interrupt",
+        "reason" => "Balance alert still open",
+        "message" => "DeepSeek 平台余额降至 994.8 元，需要确认充值。",
+        "card" => %{
+          "prompt" => "这条余额告警怎么跟进？",
+          "choices" => [
+            %{"label" => "去 #comma-app-alerts 核对 https://evil.test"},
+            %{"label" => "晚点 2 小时再提醒"},
+            %{"label" => "忽略"}
+          ]
+        }
+      }
+
+      assert {:ok, {:handoff, decided_item, cleaned_msg}} =
+               ProactiveCheck.decide(answer, raw_item, now_dt)
+
+      assert decided_item["card"] == %{
+               "prompt" => "这条余额告警怎么跟进？",
+               "choices" => [
+                 %{"label" => "去 #comma-app-alerts 核对"},
+                 %{"label" => "晚点 2 小时再提醒"}
+               ]
+             }
+
+      # Malformed card degrades gracefully to nil without failing :invalid_attention_decision.
+      assert {:ok, {:handoff, degraded_item, _}} =
+               ProactiveCheck.decide(Map.put(answer, "card", "bad-shape"), raw_item, now_dt)
+
+      refute Map.has_key?(degraded_item, "card")
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv,
+                 [{decided_item, {:ok, {:handoff, decided_item, cleaned_msg}}}],
+                 now_ms,
+                 3,
+                 snapshot_tail_seq: snap_seq
+               )
+
+      {:ok, messages} = Conversations.list_group_conversation_messages(group, c.home)
+      agent_msg = Enum.find(messages, &(&1["kind"] == "message" and &1["actor_type"] == "agent"))
+      q = ConversationQuestion.question_block(agent_msg["content"])
+      assert q["prompt"] == "这条余额告警怎么跟进？"
+
+      assert Enum.map(q["choices"], & &1["label"]) == [
+               "去 #comma-app-alerts 核对",
+               "晚点 2 小时再提醒",
+               "先不用"
+             ]
+
+      # Telegram fallback forwards clean text only without leaking question card options.
+      assert [job] = fallback_jobs()
+      assert :ok = ProactiveUnreadFallback.perform(job)
+      assert_received {:telegram_sent, %{"text" => tg_text}}
+      assert tg_text =~ "994.8"
+      refute tg_text =~ "这条余额告警怎么跟进"
+      refute tg_text =~ "晚点 2 小时再提醒"
+
+      # Tapping dismiss folds silently (empty participant_ids); tapping action_1 on a second card wakes Router.
+      assert {:ok, close_res} =
+               RouterConversationInput.append_user_message(group, %{
+                 "reply_to_message_id" => agent_msg["message_id"],
+                 "content" => [
+                   %{"type" => "text", "text" => "先不用"},
+                   %{
+                     "type" => "question_answer",
+                     "question_message_id" => agent_msg["message_id"],
+                     "choice_ids" => ["dismiss"]
+                   }
+                 ]
+               })
+
+      {:ok, close_msg} =
+        Conversations.get_group_conversation_message(group, c.home, close_res["message_id"])
+
+      assert get_in(close_msg, ["delivery_filter", "participant_ids"]) == []
+
+      raw_item_2 =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/u/0/#inbox/ds-card-2",
+          %{
+            "title" => "[ALERT] DeepSeek balance low 2",
+            "excerpt" => "Balance 800 CNY",
+            "relationship" => "awaiting_your_reply"
+          }
+        )
+
+      {:ok, {:handoff, decided_2, msg_2}} =
+        ProactiveCheck.decide(
+          answer |> Map.put("id", raw_item_2["id"]) |> Map.put("reversible", false),
+          raw_item_2,
+          now_dt
+        )
+
+      {:ok, _, snap_seq_2} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv_2} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_2,
+                 [{decided_2, {:ok, {:handoff, decided_2, msg_2}}}],
+                 now_ms + 15 * 60_000,
+                 3,
+                 snapshot_tail_seq: snap_seq_2
+               )
+
+      {:ok, msgs_2} = Conversations.list_group_conversation_messages(group, c.home)
+
+      agent_msgs_after =
+        Enum.filter(msgs_2, &(&1["kind"] == "message" and &1["actor_type"] == "agent"))
+
+      agent_msg_2 =
+        Enum.find(
+          agent_msgs_after,
+          &(&1["message_id"] != agent_msg["message_id"] and &1["seq"] > agent_msg["seq"])
+        )
+
+      assert is_map(agent_msg_2)
+      assert agent_msg_2["message_id"] != agent_msg["message_id"]
+      assert agent_msg_2["seq"] > agent_msg["seq"]
+
+      q2 = ConversationQuestion.question_block(agent_msg_2["content"])
+      close_choices = Enum.filter(q2["choices"], &(&1["action"] == "close"))
+      assert length(close_choices) == 1
+
+      assert {:ok, pick_res} =
+               RouterConversationInput.append_user_message(group, %{
+                 "user_id" => c.user["id"],
+                 "reply_to_message_id" => agent_msg_2["message_id"],
+                 "content" => [
+                   %{"type" => "text", "text" => "去 #comma-app-alerts 核对"},
+                   %{
+                     "type" => "question_answer",
+                     "question_message_id" => agent_msg_2["message_id"],
+                     "choice_ids" => ["action_1"]
+                   }
+                 ]
+               })
+
+      {:ok, pick_msg} =
+        Conversations.get_group_conversation_message(group, c.home, pick_res["message_id"])
+
+      assert pick_msg["reply_to_message_id"] == agent_msg_2["message_id"]
+      assert pick_msg["actor_type"] == "user"
+      assert pick_msg["user_id"] == c.user["id"]
+      {:ok, router_conv} = RouterConversationInput.ensure(group)
+      router_pid = router_conv["router_participant_id"]
+      assert is_binary(router_pid)
+      assert get_in(pick_msg, ["delivery_filter", "participant_ids"]) == [router_pid]
+
+      # Direct-home delivery writes a no_wake background note (not a proactive_handoff origin),
+      # so an ordinary tap on a direct-home card is a regular user reply. Here we verify a mixed
+      # activation that pairs a Router proactive_handoff system origin with the encoded delivery
+      # source identity of this tap: naming the tap's sid succeeds and binds the owner, omitting
+      # it fails with proactive_handoff_not_delegation, and a mismatched id fails with
+      # task_source_unknown.
+      assert {:ok, sid} =
+               SalixIM.ConversationSourceIdentity.encode(
+                 c.home,
+                 pick_msg["message_id"],
+                 router_pid
+               )
+
+      handoff_origin = %{
+        "provider" => "internal",
+        "conversation_kind" => "user_chat",
+        "conversation_id" => c.home,
+        "agent_group_id" => group,
+        "source_actor_type" => "system",
+        "proactive_handoff" => true
+      }
+
+      user_origin = %{
+        "provider" => "internal",
+        "conversation_kind" => "user_chat",
+        "conversation_id" => c.home,
+        "agent_group_id" => group,
+        "participant_id" => router_pid,
+        "source_participant_id" => pick_msg["participant_id"],
+        "source_actor_type" => pick_msg["actor_type"],
+        "message_id" => pick_msg["message_id"],
+        "message_seq" => pick_msg["seq"],
+        "source_message_id" => sid
+      }
+
+      prov_ctx = %{
+        group_id: group,
+        trusted_origins: [handoff_origin, user_origin],
+        source_message_ids: [sid]
+      }
+
+      assert {:ok, selected_ctx} =
+               SalixAgent.ToolCallProvenance.select(
+                 %{
+                   name: "im_api.internal.task.create",
+                   args: %{"content" => "Check balance", "source_message_id" => sid}
+                 },
+                 prov_ctx
+               )
+
+      assert {:person, ^user_origin, ^sid} = selected_ctx.acting
+      assert selected_ctx.trusted_origins == [user_origin]
+      assert selected_ctx.source_message_ids == [sid]
+
+      assert {:error, "proactive_handoff_not_delegation"} =
+               SalixAgent.ToolCallProvenance.select(
+                 %{name: "im_api.internal.task.create", args: %{"content" => "Check balance"}},
+                 prov_ctx
+               )
+
+      assert {:error, "task_source_unknown"} =
+               SalixAgent.ToolCallProvenance.select(
+                 %{
+                   name: "im_api.internal.task.create",
+                   args: %{
+                     "content" => "Check balance",
+                     "source_message_id" => "msg_wrong_source"
+                   }
+                 },
+                 prov_ctx
+               )
+
+      # Pure question_answer choice tap containing a <salix-command>help</salix-command> block
+      # routes to Router instead of intercepting and posting a control-command reply.
+      raw_item_3 =
+        insert_pending_item!(
+          c.profile,
+          "gmail",
+          "https://mail.google.com/mail/u/0/#inbox/ds-card-3",
+          %{
+            "title" => "[ALERT] DeepSeek balance low 3",
+            "excerpt" => "Balance 700 CNY",
+            "relationship" => "awaiting_your_reply"
+          }
+        )
+
+      {:ok, {:handoff, decided_3, msg_3}} =
+        ProactiveCheck.decide(
+          answer |> Map.put("id", raw_item_3["id"]) |> Map.put("reversible", false),
+          raw_item_3,
+          now_dt
+        )
+
+      {:ok, _, snap_seq_3} = ProactiveDirectHome.snapshot_history(group, c.home)
+      {:ok, conv_3} = Conversations.get_group_conversation_record(group, c.home)
+
+      assert {:ok, :routed} =
+               ProactiveCheck.route_screened(
+                 c.workspace,
+                 c.ctx,
+                 c.home,
+                 c.profile,
+                 conv_3,
+                 [{decided_3, {:ok, {:handoff, decided_3, msg_3}}}],
+                 now_ms + 30 * 60_000,
+                 3,
+                 snapshot_tail_seq: snap_seq_3
+               )
+
+      {:ok, msgs_3} = Conversations.list_group_conversation_messages(group, c.home)
+
+      agent_msg_3 =
+        Enum.find(
+          msgs_3,
+          &(&1["kind"] == "message" and &1["actor_type"] == "agent" and
+              &1["seq"] > agent_msg_2["seq"])
+        )
+
+      assert is_map(agent_msg_3)
+      before_cmd_count = length(msgs_3)
+
+      assert {:ok, tap_cmd_res} =
+               RouterConversationInput.append_user_message(group, %{
+                 "reply_to_message_id" => agent_msg_3["message_id"],
+                 "content" => [
+                   %{"type" => "text", "text" => "<salix-command>help</salix-command>"},
+                   %{
+                     "type" => "question_answer",
+                     "question_message_id" => agent_msg_3["message_id"],
+                     "choice_ids" => ["action_1"]
+                   }
+                 ]
+               })
+
+      {:ok, tap_cmd_msg} =
+        Conversations.get_group_conversation_message(group, c.home, tap_cmd_res["message_id"])
+
+      assert get_in(tap_cmd_msg, ["delivery_filter", "participant_ids"]) == [router_pid]
+
+      {:ok, msgs_after_tap} = Conversations.list_group_conversation_messages(group, c.home)
+      assert length(msgs_after_tap) == before_cmd_count + 1
+
+      # By contrast, a normal typed control command (no question_answer) sets empty delivery_filter and intercepts.
+      assert {:ok, typed_cmd_res} =
+               RouterConversationInput.append_user_message(group, %{
+                 "content" => [
+                   %{"type" => "text", "text" => "<salix-command>help</salix-command>"}
+                 ]
+               })
+
+      {:ok, typed_cmd_msg} =
+        Conversations.get_group_conversation_message(group, c.home, typed_cmd_res["message_id"])
+
+      assert get_in(typed_cmd_msg, ["delivery_filter", "participant_ids"]) == []
+    end
+
+    test "owner card dismiss and skip atomically mark active automatic direct-home matter handled with auth, staleness, and retry guards",
+         c do
+      group = c.workspace["default_group_id"]
+      now_dt = SystemsClock.utc_now()
+      now_ms = DateTime.to_unix(now_dt, :millisecond)
+
+      route_card = fn suffix, title, at_ms ->
+        raw_item =
+          insert_pending_item!(
+            c.profile,
+            "gmail",
+            "https://mail.google.com/mail/u/0/#inbox/dismiss-#{suffix}",
+            %{
+              "title" => title,
+              "excerpt" => "Routine follow-up #{suffix}",
+              "relationship" => "awaiting_your_reply"
+            }
+          )
+
+        answer = %{
+          "id" => raw_item["id"],
+          "repeats" => false,
+          "code" => false,
+          "role" => "act",
+          "link" => "named",
+          "cost" => "Minor delay",
+          "due" => nil,
+          "reversible" => true,
+          "decision" => "interrupt",
+          "reason" => "Needs quick check #{suffix}",
+          "message" => "Check #{title} when convenient.",
+          "card" => %{
+            "prompt" => "Handle #{suffix}?",
+            "choices" => [%{"label" => "Open item"}]
+          }
+        }
+
+        {:ok, {:handoff, decided, cleaned_msg}} = ProactiveCheck.decide(answer, raw_item, now_dt)
+        {:ok, _, snap_seq} = ProactiveDirectHome.snapshot_history(group, c.home)
+        {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+        {:ok, before_msgs} = Conversations.list_group_conversation_messages(group, c.home)
+        before_ids = MapSet.new(before_msgs, & &1["message_id"])
+
+        assert {:ok, :routed} =
+                 ProactiveCheck.route_screened(
+                   c.workspace,
+                   c.ctx,
+                   c.home,
+                   c.profile,
+                   conv,
+                   [{decided, {:ok, {:handoff, decided, cleaned_msg}}}],
+                   at_ms,
+                   3,
+                   snapshot_tail_seq: snap_seq
+                 )
+
+        {:ok, after_msgs} = Conversations.list_group_conversation_messages(group, c.home)
+
+        agent_msg =
+          Enum.find(
+            after_msgs,
+            &(&1["kind"] == "message" and &1["actor_type"] == "agent" and
+                not MapSet.member?(before_ids, &1["message_id"]))
+          )
+
+        assert is_map(agent_msg)
+        key = get_in(agent_msg, ["metadata", "mail_source"])
+        assert is_binary(key) and key != ""
+        {agent_msg, key}
+      end
+
+      entry_of = fn key ->
+        {:ok, conv} = Conversations.get_group_conversation_record(group, c.home)
+        MailInteraction.entries(conv)[key]
+      end
+
+      {card_1, key_1} = route_card.("c1", "Weekly digest approval", now_ms)
+      qid_1 = card_1["message_id"]
+
+      # 1. Missing comma_owner_interaction (runtime/untrusted caller) folds silently without mutating matter.
+      assert {:ok, _} =
+               RouterConversationInput.append_user_message(group, %{
+                 "user_id" => c.user["id"],
+                 "reply_to_message_id" => qid_1,
+                 "client_request_id" => "req-untrusted-1",
+                 "content" => [
+                   %{"type" => "text", "text" => "Not now"},
+                   %{
+                     "type" => "question_answer",
+                     "question_message_id" => qid_1,
+                     "choice_ids" => ["dismiss"]
+                   }
+                 ]
+               })
+
+      assert entry_of.(key_1)["state"] == "active"
+
+      # An untrusted dismiss with a distinct client_request_id does not claim the owner's
+      # canonical `client_request:question-answer:<qid>` slot.
+      # 2. Wrong user_id, "current", and restricted_session do not dismiss even with comma_owner_interaction: true.
+      for {bad_attrs, req_id} <- [
+            {%{"user_id" => "usr_other"}, "req-wrong-user"},
+            {%{"user_id" => "current"}, "req-current"},
+            {%{"user_id" => c.user["id"], "metadata" => %{"restricted_session" => true}},
+             "req-restricted"}
+          ] do
+        assert {:ok, _} =
+                 RouterConversationInput.append_user_message(
+                   group,
+                   Map.merge(bad_attrs, %{
+                     "reply_to_message_id" => qid_1,
+                     "client_request_id" => req_id,
+                     "content" => [
+                       %{"type" => "text", "text" => "Not now"},
+                       %{
+                         "type" => "question_answer",
+                         "question_message_id" => qid_1,
+                         "choice_ids" => ["dismiss"]
+                       }
+                     ]
+                   }),
+                   comma_owner_interaction: true
+                 )
+
+        assert entry_of.(key_1)["state"] == "active"
+      end
+
+      # 3. Disabling the automatic-message switch still allows the owner to dismiss an existing card.
+      assert {:ok, _} =
+               ConversationServer.configure_proactive(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 false,
+                 "cfg-off-dismiss"
+               )
+
+      assert {:ok, dismiss_res} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "reply_to_message_id" => qid_1,
+                   "client_request_id" => "req-owner-dismiss-1",
+                   "content" => [
+                     %{"type" => "text", "text" => "Not now"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => qid_1,
+                       "choice_ids" => ["dismiss"]
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      {:ok, dismiss_msg} =
+        Conversations.get_group_conversation_message(group, c.home, dismiss_res["message_id"])
+
+      assert get_in(dismiss_msg, ["delivery_filter", "participant_ids"]) == []
+      assert dismiss_msg["client_request_id"] == "req-owner-dismiss-1"
+      assert is_nil(dismiss_msg["idempotency_key"])
+
+      assert {:ok, dismiss_res_id} =
+               Conversations.get_group_conversation_message_id_by_client_request_id(
+                 group,
+                 c.home,
+                 "question-answer:" <> qid_1
+               )
+
+      assert dismiss_res_id == dismiss_res["message_id"]
+
+      handled_1 = entry_of.(key_1)
+      assert handled_1["state"] == "handled"
+      assert is_nil(handled_1["home_message_id"])
+      assert handled_1["resolution"]["dismissed"] == true
+      assert handled_1["resolution"]["kind"] == "card_dismissed"
+      assert is_integer(handled_1["resolution"]["closed_at"])
+      refute ProactiveUnreadFallback.eligible?(handled_1)
+
+      # Re-submitting with the same client_request_id (inserted: false) is idempotent.
+      assert {:ok, replay_res} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "reply_to_message_id" => qid_1,
+                   "client_request_id" => "req-owner-dismiss-1",
+                   "content" => [
+                     %{"type" => "text", "text" => "Not now"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => qid_1,
+                       "choice_ids" => ["dismiss"]
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      assert replay_res["inserted"] == false
+      assert entry_of.(key_1)["generation"] == handled_1["generation"]
+
+      # 4. MemberPortrait recovers persisted dismissal even when Home transcript is empty.
+      {:ok, conv_after_1} = Conversations.get_group_conversation_record(group, c.home)
+
+      signals =
+        CommaWeb.MemberPortrait.feedback_signals(
+          c.profile,
+          [],
+          MailInteraction.entries(conv_after_1),
+          [],
+          now_ms + 1_000
+        )
+
+      assert Enum.any?(signals, fn s ->
+               s["signal"] == "dismissed_card" and s["subject"] =~ "Weekly digest approval"
+             end)
+
+      # ProactiveCheck.attention_input preserves resolution.dismissed in model matters.
+      known = ProactiveCheck.matters(conv_after_1, c.user["id"], now_dt)
+      model_input = ProactiveCheck.attention_input([], [], [], now_dt, known)
+
+      dismissed_view =
+        Enum.find(model_input["matters"], &(&1["subject"] =~ "Weekly digest approval"))
+
+      assert dismissed_view["state"] == "handled"
+      assert dismissed_view["resolution"] == %{"dismissed" => true}
+
+      # 5. ProactiveNotebook renders dismissed matter in Recently done with the dismissed label.
+      {:ok, notebook_zh} =
+        CommaWeb.ProactiveNotebook.render_for(c.workspace, c.user["id"], %{
+          ctx: c.ctx,
+          home: c.home,
+          conversation: conv_after_1,
+          profile: c.profile
+        })
+
+      assert notebook_zh =~ "## 最近完成"
+      assert notebook_zh =~ "Weekly digest approval"
+      assert notebook_zh =~ "已忽略"
+
+      # Re-enable proactive for remaining checks.
+      assert {:ok, _} =
+               ConversationServer.configure_proactive(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 true,
+                 "cfg-on-dismiss"
+               )
+
+      # 6. skip_behavior: "dismiss" with skipped: true records kind "card_skipped".
+      {card_2, key_2} = route_card.("c2", "Partner newsletter", now_ms + 60_000)
+
+      assert {:ok, _} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "reply_to_message_id" => card_2["message_id"],
+                   "client_request_id" => "req-owner-skip-2",
+                   "content" => [
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => card_2["message_id"],
+                       "choice_ids" => [],
+                       "skipped" => true
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      handled_2 = entry_of.(key_2)
+      assert handled_2["state"] == "handled"
+      assert handled_2["resolution"]["dismissed"] == true
+      assert handled_2["resolution"]["kind"] == "card_skipped"
+
+      # 7. Action choice tap (action_1) keeps matter active, and task-linked / stale-qid / station_task calls are no-ops.
+      {card_3, key_3} = route_card.("c3", "Vendor renewal quote", now_ms + 120_000)
+
+      assert {:ok, _} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "reply_to_message_id" => card_3["message_id"],
+                   "client_request_id" => "req-owner-act-3",
+                   "content" => [
+                     %{"type" => "text", "text" => "Open item"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => card_3["message_id"],
+                       "choice_ids" => ["action_1"]
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      assert entry_of.(key_3)["state"] == "active"
+
+      # Both same-key and different-client_request_id dismiss after action_1 conflict (first-answer-wins).
+      for req_id <- ["req-owner-act-3", "req-owner-dismiss-3-different"] do
+        assert {:error, {:conflict, _}} =
+                 RouterConversationInput.append_user_message(
+                   group,
+                   %{
+                     "user_id" => c.user["id"],
+                     "reply_to_message_id" => card_3["message_id"],
+                     "client_request_id" => req_id,
+                     "content" => [
+                       %{"type" => "text", "text" => "Not now"},
+                       %{
+                         "type" => "question_answer",
+                         "question_message_id" => card_3["message_id"],
+                         "choice_ids" => ["dismiss"]
+                       }
+                     ]
+                   },
+                   comma_owner_interaction: true
+                 )
+
+        assert entry_of.(key_3)["state"] == "active"
+      end
+
+      # Mismatched request_id (not "card-dismiss:<qid>") is a no-op.
+      assert {:ok, :noop} =
+               ConversationServer.dismiss_mail_interaction_for_question(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 key_3,
+                 card_3["message_id"],
+                 "card_dismissed",
+                 "card-dismiss:wrong"
+               )
+
+      assert entry_of.(key_3)["state"] == "active"
+
+      assert entry_of.(key_3)["state"] == "active"
+
+      # Stale question_message_id does not dismiss current card_3.
+      assert {:ok, :noop} =
+               ConversationServer.dismiss_mail_interaction_for_question(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 key_3,
+                 "msg1_stale_question",
+                 "card_dismissed",
+                 "card-dismiss:msg1_stale_question"
+               )
+
+      assert entry_of.(key_3)["state"] == "active"
+
+      # Linking a task prevents dismiss from closing the active matter.
+      {:ok, router_conv} = RouterConversationInput.ensure(group)
+
+      assert {:ok, _} =
+               ConversationServer.mail_interaction(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 router_conv["router_agent_id"],
+                 %{
+                   "action" => "link_task",
+                   "key" => key_3,
+                   "generation" => entry_of.(key_3)["generation"],
+                   "request_id" => "link-task-3",
+                   "task_id" => "tsk_linked_3"
+                 }
+               )
+
+      assert {:ok, :noop} =
+               ConversationServer.dismiss_mail_interaction_for_question(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 key_3,
+                 card_3["message_id"],
+                 "card_dismissed",
+                 "card-dismiss:" <> card_3["message_id"]
+               )
+
+      assert entry_of.(key_3)["state"] == "active"
+
+      # station_task direct-home entries are never dismissed by dismiss_mail_interaction_for_question.
+      st_key = MailInteraction.key("station_task", "ref_st_1")
+
+      assert {:ok, st_entry} =
+               ConversationServer.mail_interaction(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 router_conv["router_agent_id"],
+                 %{
+                   "action" => "present",
+                   "key" => st_key,
+                   "account_id" => "station_task",
+                   "thread_id" => "ref_st_1",
+                   "message_id" => "obs_st_1",
+                   "subject" => "Station task waiting",
+                   "automatic" => true,
+                   "request_id" => "present-st-1",
+                   "direct_home" => %{
+                     "content" => [%{"type" => "text", "text" => "Task needs input"}]
+                   }
+                 }
+               )
+
+      assert is_binary(st_entry["home_message_id"])
+
+      assert {:ok, :noop} =
+               ConversationServer.dismiss_mail_interaction_for_question(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 st_key,
+                 st_entry["home_message_id"],
+                 "card_dismissed",
+                 "card-dismiss:" <> st_entry["home_message_id"]
+               )
+
+      assert entry_of.(st_key)["state"] == "active"
+
+      # 8. Unverified callers cannot occupy the canonical `client_request:question-answer:<qid>`
+      # slot for a non-station-task proactive card (neither question_answer nor plain text),
+      # and the verified owner can still dismiss afterward.
+      {card_un, key_un} = route_card.("cun", "Untrusted slot test", now_ms + 180_000)
+      qid_un = card_un["message_id"]
+      std_req_un = "question-answer:" <> qid_un
+
+      assert {:error, {:conflict, _}} =
+               RouterConversationInput.append_user_message(group, %{
+                 "user_id" => c.user["id"],
+                 "reply_to_message_id" => qid_un,
+                 "client_request_id" => std_req_un,
+                 "content" => [
+                   %{"type" => "text", "text" => "Not now"},
+                   %{
+                     "type" => "question_answer",
+                     "question_message_id" => qid_un,
+                     "choice_ids" => ["dismiss"]
+                   }
+                 ]
+               })
+
+      assert {:error, {:conflict, _}} =
+               ConversationServer.append_group_conversation_message(group, c.home, %{
+                 "participant_id" => router_conv["user_participant_id"],
+                 "actor_type" => "user",
+                 "user_id" => c.user["id"],
+                 "client_request_id" => std_req_un,
+                 "delivery_filter" => %{"participant_ids" => []},
+                 "metadata" => %{"source" => "group_router"},
+                 "content" => [%{"type" => "text", "text" => "Plain-text squat attempt"}]
+               })
+
+      for bad_attrs <- [
+            %{"user_id" => "usr_other"},
+            %{"user_id" => c.user["id"], "metadata" => %{"restricted_session" => true}}
+          ] do
+        assert {:error, {:conflict, _}} =
+                 RouterConversationInput.append_user_message(
+                   group,
+                   Map.merge(bad_attrs, %{
+                     "reply_to_message_id" => qid_un,
+                     "client_request_id" => std_req_un,
+                     "content" => [
+                       %{"type" => "text", "text" => "Not now"},
+                       %{
+                         "type" => "question_answer",
+                         "question_message_id" => qid_un,
+                         "choice_ids" => ["dismiss"]
+                       }
+                     ]
+                   }),
+                   comma_owner_interaction: true
+                 )
+      end
+
+      assert {:error,
+              {:conflict, "question-answer request identity is reserved for the verified owner"}} =
+               ConversationServer.reserve_group_conversation_message(group, c.home, %{
+                 "participant_id" => router_conv["user_participant_id"],
+                 "actor_type" => "user",
+                 "user_id" => c.user["id"],
+                 "client_request_id" => std_req_un,
+                 "delivery_filter" => %{"participant_ids" => []},
+                 "metadata" => %{"source" => "group_router"},
+                 "content" => [%{"type" => "text", "text" => "Reserve squat attempt"}]
+               })
+
+      {:ok, conv_un} = Conversations.get_group_conversation_record(group, c.home)
+
+      seed_conv =
+        conv_un
+        |> Map.take(~w(kind title status created_by_agent_id owner_user_id source_refs schedule))
+        |> Map.put("participants", [
+          %{"actor_type" => "user", "user_id" => "current", "role_label" => "user"},
+          %{
+            "actor_type" => "agent",
+            "agent_id" => router_conv["router_agent_id"],
+            "role_label" => "router"
+          }
+        ])
+
+      {:ok, seed_un} =
+        SalixIM.ConversationSeedInput.prepare(group, c.home, %{
+          "created_at" => "2026-07-01T00:00:00Z",
+          "conversation" => seed_conv,
+          "messages" => [
+            %{
+              "client_request_id" => std_req_un,
+              "actor_type" => "user",
+              "user_id" => "current",
+              "content" => [%{"type" => "text", "text" => "Seed squat attempt"}],
+              "created_at" => "2026-07-01T00:00:01Z"
+            }
+          ]
+        })
+
+      assert {:error,
+              {:conflict, "question-answer request identity is reserved for the verified owner"}} =
+               ConversationServer.seed_group_conversation_transcript(group, c.home, seed_un)
+
+      assert entry_of.(key_un)["state"] == "active"
+
+      assert {:error, :not_found} =
+               Conversations.get_group_conversation_message_id_by_client_request_id(
+                 group,
+                 c.home,
+                 std_req_un
+               )
+
+      assert {:ok, %{"inserted" => true}} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "reply_to_message_id" => qid_un,
+                   "client_request_id" => std_req_un,
+                   "content" => [
+                     %{"type" => "text", "text" => "Not now"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => qid_un,
+                       "choice_ids" => ["dismiss"]
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      assert entry_of.(key_un)["state"] == "handled"
+
+      # Re-seeding a different payload against the committed slot returns :idempotency_conflict.
+      assert {:error, {:conflict, "idempotency identity was already used for different content"}} =
+               ConversationServer.seed_group_conversation_transcript(group, c.home, seed_un)
+
+      # 9a. Rolling-upgrade identity: a pre-upgrade owner action_1 written with only the standard
+      # `client_request_id = "question-answer:<qid>"` (no idempotency_key) deduplicates on retry
+      # and blocks a later dismiss under a different client_request_id or custom idempotency_key.
+      {card_old, key_old} = route_card.("cold", "Pre-upgrade action test", now_ms + 210_000)
+      qid_old = card_old["message_id"]
+
+      assert {:ok, %{"message_id" => old_act_id}} =
+               ConversationServer.append_group_conversation_message(group, c.home, %{
+                 :comma_owner_interaction => true,
+                 "participant_id" => router_conv["user_participant_id"],
+                 "actor_type" => "user",
+                 "user_id" => c.user["id"],
+                 "reply_to_message_id" => qid_old,
+                 "client_request_id" => "question-answer:" <> qid_old,
+                 "delivery_filter" => %{
+                   "participant_ids" => [router_conv["router_participant_id"]]
+                 },
+                 "metadata" => %{"source" => "group_router"},
+                 "content" => [
+                   %{"type" => "text", "text" => "Open item"},
+                   %{
+                     "type" => "question_answer",
+                     "question_message_id" => qid_old,
+                     "choice_ids" => ["action_1"]
+                   }
+                 ]
+               })
+
+      assert {:ok, %{"inserted" => false, "message_id" => ^old_act_id}} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "reply_to_message_id" => qid_old,
+                   "client_request_id" => "question-answer:" <> qid_old,
+                   "content" => [
+                     %{"type" => "text", "text" => "Open item"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => qid_old,
+                       "choice_ids" => ["action_1"]
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      for extra <- [
+            %{"client_request_id" => "req-post-upgrade-dismiss"},
+            %{
+              "client_request_id" => "req-post-upgrade-dismiss-2",
+              "idempotency_key" => "custom-idem-1"
+            }
+          ] do
+        assert {:error, {:conflict, _}} =
+                 RouterConversationInput.append_user_message(
+                   group,
+                   Map.merge(extra, %{
+                     "user_id" => c.user["id"],
+                     "reply_to_message_id" => qid_old,
+                     "content" => [
+                       %{"type" => "text", "text" => "Not now"},
+                       %{
+                         "type" => "question_answer",
+                         "question_message_id" => qid_old,
+                         "choice_ids" => ["dismiss"]
+                       }
+                     ]
+                   }),
+                   comma_owner_interaction: true
+                 )
+
+        assert entry_of.(key_old)["state"] == "active"
+      end
+
+      # 9b. Pre-reserve retry recovery using only legacy `client_request_id = "question-answer:<qid>"`,
+      # plus transient question-lookup failure failing before append without duplicating.
+      {card_rec, key_rec} = route_card.("crec", "Pre-reserve recovery test", now_ms + 240_000)
+      qid_rec = card_rec["message_id"]
+
+      assert {:ok, %{"message_id" => pre_msg_id}} =
+               ConversationServer.append_group_conversation_message(group, c.home, %{
+                 :comma_owner_interaction => true,
+                 "participant_id" => router_conv["user_participant_id"],
+                 "actor_type" => "user",
+                 "user_id" => c.user["id"],
+                 "reply_to_message_id" => qid_rec,
+                 "client_request_id" => "question-answer:" <> qid_rec,
+                 "delivery_filter" => %{"participant_ids" => []},
+                 "metadata" => %{"source" => "group_router"},
+                 "content" => [
+                   %{"type" => "text", "text" => "Not now"},
+                   %{
+                     "type" => "question_answer",
+                     "question_message_id" => qid_rec,
+                     "choice_ids" => ["dismiss"]
+                   }
+                 ]
+               })
+
+      assert entry_of.(key_rec)["state"] == "active"
+      {:ok, msgs_before_rec_fail} = Conversations.list_group_conversation_messages(group, c.home)
+
+      assert {:error, :unavailable} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "client_request_id" => "req-rec-retry-different-id",
+                   "reply_to_message_id" => qid_rec,
+                   "content" => [
+                     %{"type" => "text", "text" => "Not now"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => qid_rec,
+                       "choice_ids" => ["dismiss"]
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true,
+                 get_question_message: fn _, _, _ -> {:error, :unavailable} end
+               )
+
+      {:ok, msgs_after_rec_fail} = Conversations.list_group_conversation_messages(group, c.home)
+      assert length(msgs_after_rec_fail) == length(msgs_before_rec_fail)
+      assert entry_of.(key_rec)["state"] == "active"
+
+      assert {:ok, %{"inserted" => false, "message_id" => ^pre_msg_id}} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "client_request_id" => "req-rec-retry-different-id",
+                   "reply_to_message_id" => qid_rec,
+                   "content" => [
+                     %{"type" => "text", "text" => "Not now"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => qid_rec,
+                       "choice_ids" => ["dismiss"]
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      assert entry_of.(key_rec)["state"] == "handled"
+      assert entry_of.(key_rec)["resolution"]["dismissed"] == true
+
+      # 9c. First-attempt transient question-read failure inserts nothing and does not wake Router;
+      # retrying preserves the caller's custom client_request_id while indexing under the canonical key.
+      {card_flaky, key_flaky} = route_card.("cflk", "Transient read test", now_ms + 255_000)
+      qid_flaky = card_flaky["message_id"]
+      {:ok, msgs_before_flaky} = Conversations.list_group_conversation_messages(group, c.home)
+
+      flaky_attrs = %{
+        "user_id" => c.user["id"],
+        "client_request_id" => "req-flaky-custom",
+        "reply_to_message_id" => qid_flaky,
+        "content" => [
+          %{"type" => "text", "text" => "Not now"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => qid_flaky,
+            "choice_ids" => ["dismiss"]
+          }
+        ]
+      }
+
+      assert {:error, :unavailable} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 flaky_attrs,
+                 comma_owner_interaction: true,
+                 get_question_message: fn _, _, _ -> {:error, :unavailable} end
+               )
+
+      {:ok, msgs_after_flaky} = Conversations.list_group_conversation_messages(group, c.home)
+      assert length(msgs_after_flaky) == length(msgs_before_flaky)
+      assert entry_of.(key_flaky)["state"] == "active"
+
+      assert {:ok, %{"inserted" => true, "message_id" => flaky_msg_id}} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 flaky_attrs,
+                 comma_owner_interaction: true
+               )
+
+      {:ok, flaky_msg} = Conversations.get_group_conversation_message(group, c.home, flaky_msg_id)
+      assert get_in(flaky_msg, ["delivery_filter", "participant_ids"]) == []
+      assert flaky_msg["client_request_id"] == "req-flaky-custom"
+
+      assert {:ok, ^flaky_msg_id} =
+               Conversations.get_group_conversation_message_id_by_client_request_id(
+                 group,
+                 c.home,
+                 "question-answer:" <> qid_flaky
+               )
+
+      assert entry_of.(key_flaky)["state"] == "handled"
+
+      # 9d. On inserted: false retry, an existing committed record without the verified owner stamp
+      # returns :conflict (never silent :ok), and a transient read failure propagates for retry.
+      {card_pre_un, key_pre_un} =
+        route_card.("cpun", "Unstamped retry conflict", now_ms + 270_000)
+
+      qid_pre_un = card_pre_un["message_id"]
+
+      assert {:ok, %{"message_id" => pre_un_msg_id}} =
+               ConversationServer.append_group_conversation_message(group, c.home, %{
+                 :comma_owner_interaction => true,
+                 "participant_id" => router_conv["user_participant_id"],
+                 "actor_type" => "user",
+                 "user_id" => c.user["id"],
+                 "reply_to_message_id" => qid_pre_un,
+                 "client_request_id" => "question-answer:" <> qid_pre_un,
+                 "delivery_filter" => %{"participant_ids" => []},
+                 "metadata" => %{"source" => "group_router"},
+                 "content" => [
+                   %{"type" => "text", "text" => "Not now"},
+                   %{
+                     "type" => "question_answer",
+                     "question_message_id" => qid_pre_un,
+                     "choice_ids" => ["dismiss"]
+                   }
+                 ]
+               })
+
+      pre_un_attrs = %{
+        "user_id" => c.user["id"],
+        "client_request_id" => "question-answer:" <> qid_pre_un,
+        "reply_to_message_id" => qid_pre_un,
+        "content" => [
+          %{"type" => "text", "text" => "Not now"},
+          %{
+            "type" => "question_answer",
+            "question_message_id" => qid_pre_un,
+            "choice_ids" => ["dismiss"]
+          }
+        ]
+      }
+
+      assert {:error, {:conflict, _}} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 pre_un_attrs,
+                 comma_owner_interaction: true,
+                 get_question_message: fn g, cid, mid ->
+                   case Conversations.get_group_conversation_message(g, cid, mid) do
+                     {:ok, msg} when mid == pre_un_msg_id ->
+                       {:ok, Map.delete(msg, "owner_comma_interaction_v1")}
+
+                     other ->
+                       other
+                   end
+                 end
+               )
+
+      assert entry_of.(key_pre_un)["state"] == "active"
+
+      assert {:error, :unavailable} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 pre_un_attrs,
+                 comma_owner_interaction: true,
+                 get_question_message: fn g, cid, mid ->
+                   if mid == pre_un_msg_id,
+                     do: {:error, :unavailable},
+                     else: Conversations.get_group_conversation_message(g, cid, mid)
+                 end
+               )
+
+      assert entry_of.(key_pre_un)["state"] == "active"
+
+      assert {:ok, %{"inserted" => false, "message_id" => ^pre_un_msg_id}} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 pre_un_attrs,
+                 comma_owner_interaction: true
+               )
+
+      assert entry_of.(key_pre_un)["state"] == "handled"
+
+      # 9e. A verified owner's free-text `other` answer accompanied by a control command still
+      # binds the canonical first-answer-wins identity (keeping command delivery silent), so a
+      # later dismiss under a different client_request_id conflicts and leaves the matter active.
+      {card_cmd, key_cmd} = route_card.("ccmd", "Command other answer test", now_ms + 285_000)
+      qid_cmd = card_cmd["message_id"]
+
+      assert {:ok, %{"inserted" => true, "message_id" => cmd_msg_id}} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "client_request_id" => "req-cmd-other-custom",
+                   "reply_to_message_id" => qid_cmd,
+                   "content" => [
+                     %{"type" => "text", "text" => "<salix-command>help</salix-command>"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => qid_cmd,
+                       "choice_ids" => [],
+                       "other" => "Need help first"
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      {:ok, cmd_msg} = Conversations.get_group_conversation_message(group, c.home, cmd_msg_id)
+      assert get_in(cmd_msg, ["delivery_filter", "participant_ids"]) == []
+      assert cmd_msg["client_request_id"] == "req-cmd-other-custom"
+
+      assert {:ok, ^cmd_msg_id} =
+               Conversations.get_group_conversation_message_id_by_client_request_id(
+                 group,
+                 c.home,
+                 "question-answer:" <> qid_cmd
+               )
+
+      assert {:error, {:conflict, _}} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "client_request_id" => "req-cmd-dismiss-later",
+                   "reply_to_message_id" => qid_cmd,
+                   "content" => [
+                     %{"type" => "text", "text" => "Not now"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => qid_cmd,
+                       "choice_ids" => ["dismiss"]
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      assert entry_of.(key_cmd)["state"] == "active"
+
+      # 10. Post-reserve / pre-commit interrupted dismiss (home_message_id already nil, state handled,
+      # pending present) replays cleanly via dismiss_mail_interaction_for_question, clears pending,
+      # keeps generation and closed_at unchanged, and emits exactly one mail.handled app_event.
+      {card_p, key_p} = route_card.("cpend", "Interrupted reserve test", now_ms + 300_000)
+      qid_p = card_p["message_id"]
+      req_p = "card-dismiss:" <> qid_p
+      active_p = entry_of.(key_p)
+
+      {:ok, conv_p} = Conversations.get_group_conversation_record(group, c.home)
+
+      pending_cmd = %{
+        "action" => "handled",
+        "key" => key_p,
+        "request_id" => req_p,
+        "generation" => active_p["generation"],
+        "resolution" => %{"dismissed" => true, "kind" => "card_dismissed"}
+      }
+
+      reserved_conv =
+        MailInteraction.reserve(conv_p, c.user["id"], pending_cmd, now_ms + 301_000, "t-res")
+
+      reserved_entry = MailInteraction.raw_entry(reserved_conv, key_p)
+      assert reserved_entry["state"] == "handled"
+      assert is_nil(reserved_entry["home_message_id"])
+      assert is_map(reserved_entry["pending"])
+
+      assert {:ok, _} =
+               ConversationServer.update_group_conversation_metadata_key(
+                 group,
+                 c.home,
+                 "mail_interactions",
+                 get_in(reserved_conv, ["metadata", "mail_interactions"])
+               )
+
+      assert {:ok, finalized_p} =
+               ConversationServer.dismiss_mail_interaction_for_question(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 key_p,
+                 qid_p,
+                 "card_dismissed",
+                 req_p,
+                 router_conv["router_agent_id"]
+               )
+
+      assert finalized_p["state"] == "handled"
+      assert finalized_p["generation"] == reserved_entry["generation"]
+      assert finalized_p["resolution"]["closed_at"] == reserved_entry["resolution"]["closed_at"]
+
+      {:ok, conv_after_p} = Conversations.get_group_conversation_record(group, c.home)
+      assert is_nil(MailInteraction.raw_entry(conv_after_p, key_p)["pending"])
+
+      assert {:ok, :noop} =
+               ConversationServer.dismiss_mail_interaction_for_question(
+                 group,
+                 c.home,
+                 c.user["id"],
+                 key_p,
+                 qid_p,
+                 "card_dismissed",
+                 req_p,
+                 router_conv["router_agent_id"]
+               )
+
+      {:ok, all_msgs_p} = Conversations.list_group_conversation_messages(group, c.home)
+
+      handled_events_p =
+        Enum.filter(all_msgs_p, fn m ->
+          m["kind"] == "app_event" and get_in(m, ["metadata", "event_type"]) == "mail.handled" and
+            get_in(m, ["metadata", "mail_source"]) == key_p
+        end)
+
+      assert length(handled_events_p) == 1
+
+      # 11. Rolling-deploy compatibility: an older actor passing `dismiss_for_question` without
+      # `generation` straight to `MailInteraction.plan/4` rejects cleanly without mutating state,
+      # and `MailInteraction.dismissed_resolution?/1` recovers `kind` if `dismissed` was stripped.
+      assert {:error, :mail_source_changed} =
+               MailInteraction.plan(
+                 conv_after_p,
+                 c.user["id"],
+                 %{
+                   "action" => "dismiss_for_question",
+                   "key" => key_3,
+                   "request_id" => "card-dismiss:" <> card_3["message_id"]
+                 },
+                 now_ms + 302_000
+               )
+
+      assert MailInteraction.dismissed_resolution?(%{"kind" => "card_dismissed"})
+      assert MailInteraction.dismissed_resolution?(%{"kind" => "card_skipped"})
+
+      refute MailInteraction.dismissed_resolution?(%{
+               "advice_closed" => true,
+               "kind" => "card_dismissed"
+             })
+
+      refute MailInteraction.dismissed_resolution?(%{"kind" => "resolved"})
+
+      # 12. MemberPortrait.preload_missing_questions/3 loads scrolled-off agent cards so a dismiss
+      # reply inside the 24-message tail is excluded from conversation and emitted as feedback.
+      {card_pre, key_pre} = route_card.("cpre", "Scrolled card digest", now_ms + 360_000)
+      qid_pre = card_pre["message_id"]
+      active_pre = entry_of.(key_pre)
+
+      for i <- 1..25 do
+        assert {:ok, _} =
+                 ConversationServer.append_group_conversation_message(group, c.home, %{
+                   :comma_owner_interaction => true,
+                   "participant_id" => router_conv["user_participant_id"],
+                   "actor_type" => "user",
+                   "user_id" => c.user["id"],
+                   "client_request_id" => "req-filler-#{i}",
+                   "delivery_filter" => %{"participant_ids" => []},
+                   "metadata" => %{"source" => "group_router"},
+                   "content" => [%{"type" => "text", "text" => "Filler note #{i}"}]
+                 })
+      end
+
+      assert {:ok, _} =
+               RouterConversationInput.append_user_message(
+                 group,
+                 %{
+                   "user_id" => c.user["id"],
+                   "reply_to_message_id" => qid_pre,
+                   "client_request_id" => "question-answer:" <> qid_pre,
+                   "content" => [
+                     %{"type" => "text", "text" => "SkipScrolledCardUnique"},
+                     %{
+                       "type" => "question_answer",
+                       "question_message_id" => qid_pre,
+                       "choice_ids" => ["dismiss"]
+                     }
+                   ]
+                 },
+                 comma_owner_interaction: true
+               )
+
+      {:ok, tail_24} =
+        Conversations.list_group_conversation_messages(group, c.home, tail: 24, limit: 24)
+
+      refute Enum.any?(tail_24, &(&1["message_id"] == qid_pre))
+
+      preloaded = CommaWeb.MemberPortrait.preload_missing_questions(group, c.home, tail_24)
+      assert Enum.any?(preloaded, &(&1["message_id"] == qid_pre))
+
+      assert [] ==
+               CommaWeb.MemberPortrait.feedback_signals(
+                 c.profile,
+                 [],
+                 %{key_pre => active_pre},
+                 tail_24,
+                 now_ms + 361_000
+               )
+
+      with_preload_signals =
+        CommaWeb.MemberPortrait.feedback_signals(
+          c.profile,
+          [],
+          %{key_pre => active_pre},
+          preloaded ++ tail_24,
+          now_ms + 361_000
+        )
+
+      assert Enum.any?(with_preload_signals, fn s ->
+               s["signal"] == "dismissed_card" and s["subject"] =~ "Scrolled card digest"
+             end)
+
+      without_preload_conv =
+        CommaWeb.MemberPortrait.input([], tail_24, [], "peng", [], %{})
+        |> Map.get("conversation", [])
+
+      with_preload_conv =
+        CommaWeb.MemberPortrait.input([], preloaded ++ tail_24, [], "peng", [], %{})
+        |> Map.get("conversation", [])
+
+      assert inspect(without_preload_conv) =~ "SkipScrolledCardUnique"
+      refute inspect(with_preload_conv) =~ "SkipScrolledCardUnique"
+    end
+  end
+
+  defp insert_pending_item!(profile, toolkit, url, attrs) do
+    [item] = insert_pending_items!(profile, toolkit, [{url, attrs}])
+    item
+  end
+
+  defp insert_pending_items!(profile, toolkit, specs) do
+    source_id = "src_#{toolkit}"
+    now = SystemsClock.utc_now()
+
+    sources =
+      [
+        %{"connectionId" => source_id, "toolkit" => toolkit, "enabled" => true}
+        | Enum.reject(profile.sources || [], &(&1["connectionId"] == source_id))
+      ]
+
+    _profile =
+      Repo.update!(Ecto.Changeset.change(profile, sources: sources, relevance_mode: "member"))
+
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   source_id => %{
+                     "toolkit" => toolkit,
+                     "app" => String.capitalize(toolkit),
+                     "items" => []
+                   }
+                 }
+               },
+               [source_id],
+               now
+             )
+
+    raw_items =
+      Enum.map(specs, fn {url, attrs} ->
+        %{
+          "item_key" => "item:" <> Base.encode16(:crypto.hash(:sha256, url), case: :lower),
+          "toolkit" => toolkit,
+          "app" => String.capitalize(toolkit),
+          "url" => url,
+          "title" => attrs["title"] || "Item",
+          "excerpt" => attrs["excerpt"] || "Needs attention",
+          "relationship" => attrs["relationship"] || "mentioned_you",
+          "facts" => attrs["facts"] || %{},
+          "context" => %{}
+        }
+      end)
+
+    assert {:ok, _} =
+             MemberSourceItems.record(
+               profile.id,
+               %{
+                 collected: %{
+                   source_id => %{
+                     "toolkit" => toolkit,
+                     "app" => String.capitalize(toolkit),
+                     "items" => raw_items
+                   }
+                 }
+               },
+               [source_id],
+               DateTime.add(now, 1, :second)
+             )
+
+    Enum.map(specs, fn {url, attrs} ->
+      record =
+        Repo.one!(
+          from(i in MemberSourceItem,
+            where: i.profile_id == ^profile.id and i.url == ^url
+          )
+        )
+
+      Map.merge(
+        %{
+          "id" => record.id,
+          "record" => record,
+          "sourceId" => source_id,
+          "sourceVersion" => record.fingerprint,
+          "toolkit" => toolkit,
+          "app" => String.capitalize(toolkit),
+          "url" => url,
+          "arrivedAt" => record.changed_at,
+          "promptContext" => record.prompt_context || ""
+        },
+        attrs
+      )
+    end)
+  end
+
+  defp bind_telegram!(workspace, owner_id, telegram_user_id) do
+    assert {:ok, connect} =
+             ProviderConnects.ensure_managed_telegram_im_connect(
+               workspace["salix_tenant_id"],
+               workspace["default_group_id"],
+               %{"bot_token" => "test-telegram-token", "telegram_user_id" => telegram_user_id}
+             )
+
+    assert {:ok, _} =
+             TelegramLinks.put_managed_link(
+               owner_id,
+               workspace["id"],
+               %{"id" => telegram_user_id, "username" => "peng"},
+               connect["connect_id"]
+             )
+
+    assert :ok =
+             ProviderConnects.activate_managed_telegram_im_connect(
+               workspace["salix_tenant_id"],
+               workspace["default_group_id"],
+               connect["connect_id"]
+             )
+
+    connect["connect_id"]
+  end
+
+  defp fallback_jobs do
+    Repo.all(
+      from(j in Oban.Job,
+        where: j.worker == "CommaWeb.ProactiveUnreadFallback",
+        order_by: [asc: j.id]
+      )
+    )
+  end
+end

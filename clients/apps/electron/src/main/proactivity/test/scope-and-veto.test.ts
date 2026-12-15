@@ -126,12 +126,25 @@ describe("hardVeto", () => {
         noBlocks
       )
     ).toBe(true);
-    for (const bundleId of ["com.tinyspeck.slackmacgap", "com.tencent.xinWeChat"]) {
+    for (const bundleId of [
+      "com.tinyspeck.slackmacgap",
+      "com.tencent.xinWeChat",
+      "org.telegram.desktop",
+      "com.microsoft.teams2",
+      "org.whispersystems.signal-desktop",
+      "com.tencent.qq",
+      "com.alibaba.DingTalkMac",
+      "com.apple.Notes",
+      "notion.id",
+      "md.obsidian",
+    ]) {
       expect(
-        hardVeto(focus("x", { bundleId, fullscreen: true }), calm, noBlocks)
+        hardVeto(focus("x", { bundleId, fullscreen: true }), calm, noBlocks),
+        bundleId
       ).toBeNull();
       expect(
-        anchorVetoed(focus("x", { bundleId, fullscreen: true }), calm, noBlocks)
+        anchorVetoed(focus("x", { bundleId, fullscreen: true }), calm, noBlocks),
+        bundleId
       ).toBe(false);
     }
     expect(hardVeto(focus("jie tu", { markedTextLength: 6 }), calm, noBlocks)).toBe(
@@ -230,6 +243,34 @@ describe("hardVeto", () => {
     };
     expect(hardVeto(shortTopArea, calm, noBlocks)).toBe("chrome_or_tiny_field");
 
+    // Tall allowlisted AXWebArea near top of window (e.g. Apple Notes / Mail below 52pt toolbar) is allowed;
+    // short AXWebArea (< 100pt) at top is still vetoed as chrome.
+    for (const bundleId of ["com.apple.Notes", "com.apple.mail"]) {
+      const tallWebArea = focus("请把 Q4 Review.pdf 发你", {
+        bundleId,
+        role: "AXWebArea",
+        frame: { x: 260, y: 90, width: 700, height: 680 },
+      });
+      tallWebArea.window = {
+        ...tallWebArea.window!,
+        frame: { x: 0, y: 38, width: 1000, height: 800 },
+      };
+      expect(hardVeto(tallWebArea, calm, noBlocks), bundleId).toBeNull();
+
+      const shortWebArea = focus("x", {
+        bundleId,
+        role: "AXWebArea",
+        frame: { x: 260, y: 90, width: 320, height: 48 },
+      });
+      shortWebArea.window = {
+        ...shortWebArea.window!,
+        frame: { x: 0, y: 38, width: 1000, height: 800 },
+      };
+      expect(hardVeto(shortWebArea, calm, noBlocks), bundleId).toBe(
+        "chrome_or_tiny_field"
+      );
+    }
+
     // AXComboBox is rejected outright.
     expect(hardVeto(focus("report.pdf", { role: "AXComboBox" }), calm, noBlocks)).toBe(
       "not_editable"
@@ -261,6 +302,33 @@ describe("scope", () => {
     const beforeClear = tracker.epoch;
     expect(tracker.observe(focus("", { windowId: 2 }))).toBe(true);
     expect(tracker.epoch).toBe(beforeClear + 1);
+  });
+
+  it("matchesIdentity recognizes same target without mutating epoch and rejects window or thread changes", () => {
+    const tracker = new ContextTracker();
+    const base = focus("发 PDF", { windowId: 1, title: "(2) Grace - Slack" });
+    expect(tracker.matchesIdentity(base)).toBe(false);
+    tracker.observe(base, "slack:T1/C1");
+    const ep = tracker.epoch;
+    expect(
+      tracker.matchesIdentity(
+        focus("", { windowId: 1, title: "Grace - Slack" }),
+        "slack:T1/C1"
+      )
+    ).toBe(true);
+    expect(
+      tracker.matchesIdentity(
+        focus("", { windowId: 2, title: "Grace - Slack" }),
+        "slack:T1/C1"
+      )
+    ).toBe(false);
+    expect(
+      tracker.matchesIdentity(
+        focus("", { windowId: 1, title: "Grace - Slack" }),
+        "slack:T1/C2"
+      )
+    ).toBe(false);
+    expect(tracker.epoch).toBe(ep);
   });
 
   it("keeps the scope through an unread counter in the title", () => {

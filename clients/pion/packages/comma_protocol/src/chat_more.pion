@@ -580,7 +580,7 @@ pub fn bounded_search_query(q : String) -> String {
 }
 
 // (the length of `s` in UTF-16 code units, as the server counts a span: a code point past U+FFFF two)
-fn utf16_length(s : String) -> Int {
+pub fn utf16_length(s : String) -> Int {
   let mut n = 0
   for i in 0..<s.length() {
     let b = s.code_unit_at(i)
@@ -1632,6 +1632,11 @@ pub fn decode_task_line_status(v : json::Json, path : String) -> Result[Option[P
   }
   for ps in all {
     if w.participant != "" && ps.participant_id == w.participant && ps.state == "active" {
+      return Ok(Some(ps))
+    }
+  }
+  for ps in all {
+    if ps.actor_role == "worker" && ps.state == "active" {
       return Ok(Some(ps))
     }
   }

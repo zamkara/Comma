@@ -48,17 +48,11 @@ defmodule SalixIM.TaskConversationInput do
          initial when is_map(initial) <- attrs["initial_message_attrs"],
          {:ok, group} <- GroupDirectory.get_group(group_id),
          :ok <- validate_model_input(published, group, attrs),
+         attrs <- apply_cua_default_model(published, group, attrs),
          {:ok, delegator} <-
            delegator_agent(delegator_agent_id, group_id, collaboration_attrs?(attrs)),
          {:ok, worker} <- worker_agent(worker_agent_id, group_id),
          source_refs <- stringify(attrs["source_refs"] || %{}),
-         {:ok, investigation} <-
-           SalixIM.Triage.Investigation.creation(
-             group_id,
-             delegator_agent_id,
-             worker_agent_id,
-             attrs
-           ),
          :ok <- validate_parent_refs(group_id, source_refs),
          :ok <- admit_teams_task(published, group, initial, source_refs),
          :ok <- request_loop(group, conversation_id, worker_agent_id, attrs["loop"]),
@@ -113,7 +107,6 @@ defmodule SalixIM.TaskConversationInput do
              worker,
              owner_user_id,
              source_refs,
-             investigation,
              attrs,
              now
            ),
@@ -217,6 +210,23 @@ defmodule SalixIM.TaskConversationInput do
 
   defp validate_model_input(_published, _group, _attrs), do: :ok
 
+  # An `explicit` Group has already refused a CUA Task without a model.
+  defp apply_cua_default_model(nil, group, attrs) do
+    if SalixIM.TaskModelSelection.cua_task?(attrs) and is_nil(attrs["session_model"]) and
+         is_nil(attrs["runs_on"]) and not is_list(attrs["sessions"]) do
+      scope = %{tenant_id: group["tenant_id"], group_id: group["group_id"]}
+
+      case SalixIM.Ports.TaskCreate.voice_cua_task_model(scope) do
+        {:ok, %{} = model} -> Map.put(attrs, "session_model", model)
+        _ -> attrs
+      end
+    else
+      attrs
+    end
+  end
+
+  defp apply_cua_default_model(_published, _group, attrs), do: attrs
+
   defp configure_model(spec, nil, group, attrs, delegator_id, worker),
     do:
       SalixIM.TaskModelSelection.configure_spec(
@@ -230,19 +240,9 @@ defmodule SalixIM.TaskConversationInput do
   defp configure_model(spec, _published, _group, _attrs, _delegator_id, _worker),
     do: {:ok, spec}
 
-  # Triage investigation Tasks stay on the lightweight built-in worker model
-  # (or the Worker record's own model when set in tests) instead of inheriting
-  # a heavy Group default Task model meant for coding Tasks.
   defp default_session_model(attrs, group, worker) do
-    if triage_investigation_task?(attrs) do
-      attrs["session_model"] || worker_model(worker)
-    else
-      attrs["session_model"] || default_task_model(group) || worker_model(worker)
-    end
+    attrs["session_model"] || default_task_model(group) || worker_model(worker)
   end
-
-  defp triage_investigation_task?(%{"source_refs" => %{"triage_investigation" => %{}}}), do: true
-  defp triage_investigation_task?(_attrs), do: false
 
   # The model a Worker runs a Task with when neither the Task nor its Group
   # names one: its own choice, else the platform model it follows.
@@ -272,7 +272,6 @@ defmodule SalixIM.TaskConversationInput do
          _worker,
          _owner,
          _refs,
-         _investigation,
          _attrs,
          _now
        ),
@@ -286,17 +285,16 @@ defmodule SalixIM.TaskConversationInput do
          worker,
          owner_user_id,
          source_refs,
-         investigation,
          attrs,
          now
        ) do
     with {:ok, delegator_participants} <-
-           delegator_participants(group, conversation, delegator, investigation, attrs, now),
+           delegator_participants(group, conversation, delegator, attrs, now),
          {:ok, worker_participants} <-
            worker_participants(group, conversation, worker, attrs, now) do
       {:ok,
-       SalixIM.Triage.Investigation.result_participants(investigation, now) ++
-         owner_participants(owner_user_id, now) ++
+       owner_participants(owner_user_id, now) ++
+         task_requester_participants(owner_user_id, conversation, attrs, now) ++
          personal_status_participants(group["group_id"], conversation, now) ++
          origin_provider_participants(
            group["group_id"],
@@ -389,13 +387,13 @@ defmodule SalixIM.TaskConversationInput do
 
   defp initial_worker_slots(_sessions), do: [nil]
 
-  defp delegator_participants(_group, conversation, nil, _investigation, _attrs, _now) do
+  defp delegator_participants(_group, conversation, nil, _attrs, _now) do
     if collaboration?(conversation),
       do: {:ok, []},
       else: {:error, {:bad_request, "delegator agent is required"}}
   end
 
-  defp delegator_participants(group, conversation, delegator, investigation, attrs, now) do
+  defp delegator_participants(group, conversation, delegator, attrs, now) do
     with {:ok, delegator_participant} <-
            task_agent_participant(
              group,
@@ -406,9 +404,6 @@ defmodule SalixIM.TaskConversationInput do
              origin_session_id: attrs["origin_session_id"],
              notification_filter:
                cond do
-                 investigation != nil ->
-                   %{"messages" => "none", "statuses" => "none"}
-
                  # A Collaborative Task is shared with people outside the Group:
                  # the host's Router, whose Session holds the host's private
                  # context, receives none of it.
@@ -433,6 +428,18 @@ defmodule SalixIM.TaskConversationInput do
                  # A group triage investigation's Task speaks only through its
                  # batch (`SalixIM.GroupTriageTask`): the Router receives none of it.
                  Conversations.group_triage_task?(conversation) ->
+                   %{"messages" => "none", "statuses" => "none"}
+
+                 # A Task made from a Task request: its result goes back to the
+                 # requester directly (or as an organization chat's draft),
+                 # never through the owner's Router.
+                 Conversations.task_request_task?(conversation) ->
+                   %{"messages" => "none", "statuses" => "none"}
+
+                 # A Quick Control Computer direct Worker Task: its progress and result
+                 # push straight back to the live CallActor (`SalixIM.QuickCuaTask`),
+                 # never through the Group's Router.
+                 Conversations.quick_cua_task?(conversation) ->
                    %{"messages" => "none", "statuses" => "none"}
 
                  true ->
@@ -500,12 +507,7 @@ defmodule SalixIM.TaskConversationInput do
     do: [notification_filter: @station_worker_filter]
 
   defp worker_participant_opts(attrs, group) do
-    model =
-      if triage_investigation_task?(attrs),
-        do: attrs["session_model"],
-        else: attrs["session_model"] || default_task_model(group)
-
-    [session_model: model]
+    [session_model: attrs["session_model"] || default_task_model(group)]
   end
 
   @doc """
@@ -1675,6 +1677,31 @@ defmodule SalixIM.TaskConversationInput do
   end
 
   defp owner_participants(_value, _now), do: []
+
+  # A Task Request from another person authors the opening Message as that
+  # requester. Keep a zero-delivery participant for them so ConversationActor
+  # attributes seq 1 to the real speaker while delivering nothing back to them.
+  defp task_requester_participants(
+         owner_user_id,
+         %{"metadata" => %{"task_request" => %{"sender_user_id" => sender_id}}},
+         %{"initial_author" => "task_requester", "initial_author_user_id" => sender_id},
+         now
+       )
+       when is_binary(sender_id) and sender_id != "" and sender_id != owner_user_id do
+    [
+      %{
+        "actor_type" => "user",
+        "user_id" => sender_id,
+        "role_label" => "task_requester",
+        "state" => "active",
+        "notification_filter" => %{"messages" => "none", "statuses" => "none"},
+        "created_at" => now,
+        "updated_at" => now
+      }
+    ]
+  end
+
+  defp task_requester_participants(_owner_user_id, _conversation, _attrs, _now), do: []
 
   defp collaboration?(%{"metadata" => %{"collaboration" => %{} = collaboration}}),
     do: map_size(collaboration) > 0

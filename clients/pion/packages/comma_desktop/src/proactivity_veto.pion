@@ -38,7 +38,7 @@ pub let INSIDE_TEXT_AREA_PT : Double = 240.0
 /// (around its text); None beside the field, as before.
 pub fn card_placement_for(focus : SensorFocus) -> Option[FileCardPlacement] {
   if focus.veto == Some(SensorVeto::NotAllowlisted) {
-    return Some(FileCardPlacement::{ kind: "inside", avoid_rect: None })
+    return Some(FileCardPlacement::Inside(None))
   }
   let bundle_id = match focus.app { Some(a) => a.bundle_id; None => "" }
   let element = match focus.element {
@@ -48,12 +48,12 @@ pub fn card_placement_for(focus : SensorFocus) -> Option[FileCardPlacement] {
   let role = element.role.unwrap_or("")
   let height = match element.frame { Some(f) => f.height; None => 0.0 }
   if !is_allowed_composer_bundle_id(bundle_id) && role == "AXTextArea" && height >= INSIDE_TEXT_AREA_PT {
-    return Some(FileCardPlacement::{ kind: "inside", avoid_rect: element.text_bounds })
+    return Some(FileCardPlacement::Inside(element.text_bounds))
   }
   if bundle_id == "" || !web_area_composer_bundle_ids().contains(bundle_id) || role != "AXWebArea" {
     return None
   }
-  Some(FileCardPlacement::{ kind: "inside", avoid_rect: element.text_bounds })
+  Some(FileCardPlacement::Inside(element.text_bounds))
 }
 
 ///|
@@ -113,12 +113,17 @@ pub fn allowed_composer_bundle_ids() -> Array[String] {
     "com.tinyspeck.slackmacgap",
     "com.hnc.Discord",
     "ru.keepcoder.Telegram",
+    "org.telegram.desktop",
     "net.whatsapp.WhatsApp",
     "com.electron.lark",
     "com.larksuite.larkApp",
     "com.bytedance.macos.feishu",
     "com.larksuite.macos.lark",
     "com.tencent.xinWeChat",
+    "com.microsoft.teams2",
+    "org.whispersystems.signal-desktop",
+    "com.tencent.qq",
+    "com.alibaba.DingTalkMac",
     "com.apple.mail",
     "com.readdle.SparkDesktop",
     "com.microsoft.Outlook",
@@ -129,6 +134,14 @@ pub fn allowed_composer_bundle_ids() -> Array[String] {
 ///|
 pub fn is_allowed_composer_bundle_id(bundle_id : String) -> Bool {
   allowed_composer_bundle_ids().contains(bundle_id)
+}
+
+///|
+pub fn allows_fullscreen_bundle_id(bundle_id : String) -> Bool {
+  is_allowed_composer_bundle_id(bundle_id) ||
+    web_area_composer_bundle_ids().contains(bundle_id) ||
+    bundle_id == "notion.id" ||
+    bundle_id == "md.obsidian"
 }
 
 ///|
@@ -277,7 +290,7 @@ pub fn evaluate_scope(
     return Some(VetoReason::FromSensor(SensorVeto::SecureField))
   }
   match focus.window {
-    Some(w) if w.fullscreen && !is_allowed_composer_bundle_id(app.bundle_id) =>
+    Some(w) if w.fullscreen && !allows_fullscreen_bundle_id(app.bundle_id) =>
       return Some(VetoReason::FromSensor(SensorVeto::Fullscreen))
     _ => ()
   }
@@ -286,11 +299,12 @@ pub fn evaluate_scope(
     None => ""
   }
   let title_lower = comma_protocol::ascii_lower(raw_title)
+  let origin_lower = comma_protocol::ascii_lower(match focus.window { Some(w) => w.page_origin.unwrap_or(""); None => "" })
   if title_has_private_marker(title_lower) {
     return Some(VetoReason::PrivateWindow)
   }
   for pat in settings.blocked_window_patterns {
-    if window_excluded(pat, title_lower) {
+    if window_excluded(pat, title_lower) || window_excluded(pat, origin_lower) {
       return Some(VetoReason::UserBlockedWindow)
     }
   }
@@ -319,8 +333,9 @@ pub fn evaluate_scope(
   }
   match focus.window {
     Some(w) => match w.frame {
-      // (#7538: a tall multiline editor near the window's top, Notes' body, is no chrome)
-      Some(wf) if frame.y - wf.y < TOP_CHROME_STRIP_PT && !(role_str == "AXTextArea" && frame.height >= TALL_TEXT_AREA_PT) =>
+      // (#7538: a tall multiline editor near the window's top, Notes/Mail body, is no chrome)
+      Some(wf) if frame.y - wf.y < TOP_CHROME_STRIP_PT &&
+        !((role_str == "AXTextArea" || (role_str == "AXWebArea" && web_area_composer_bundle_ids().contains(app.bundle_id))) && frame.height >= TALL_TEXT_AREA_PT) =>
         return Some(VetoReason::ChromeOrTinyField)
       _ => ()
     }
@@ -351,18 +366,19 @@ pub fn anchor_vetoed(
     return true
   }
   match focus.window {
-    Some(w) if w.fullscreen && !is_allowed_composer_bundle_id(app.bundle_id) => return true
+    Some(w) if w.fullscreen && !allows_fullscreen_bundle_id(app.bundle_id) => return true
     _ => ()
   }
   let title_lower = comma_protocol::ascii_lower(match focus.window {
     Some(w) => w.title.unwrap_or("")
     None => ""
   })
+  let origin_lower = comma_protocol::ascii_lower(match focus.window { Some(w) => w.page_origin.unwrap_or(""); None => "" })
   if title_has_private_marker(title_lower) {
     return true
   }
   for pat in settings.blocked_window_patterns {
-    if window_excluded(pat, title_lower) {
+    if window_excluded(pat, title_lower) || window_excluded(pat, origin_lower) {
       return true
     }
   }
@@ -546,8 +562,7 @@ pub fn ContextTracker::current_epoch(self : ContextTracker) -> Int {
   self.epoch
 }
 
-///|
-pub fn ContextTracker::observe(self : ContextTracker, focus : SensorFocus, thread_key~ : Option[String] = None) -> Bool {
+fn context_identity_of(focus : SensorFocus, thread_key : Option[String]) -> String {
   let arr = json::Json::Array([
     match thread_key { Some(t) => comma_protocol::jstr(t); None => json::Json::Null },
     json::Json::Int(focus.focus_change_epoch.to_int64()),
@@ -558,7 +573,20 @@ pub fn ContextTracker::observe(self : ContextTracker, focus : SensorFocus, threa
     match focus.element { Some(el) => match el.subrole { Some(r) => comma_protocol::jstr(r); None => json::Json::Null }; None => json::Json::Null },
     comma_protocol::jstr(normalize_peer_or_title(match focus.window { Some(w) => w.title; None => None })),
   ])
-  let identity = comma_protocol::encode(arr)
+  comma_protocol::encode(arr)
+}
+
+///|
+pub fn ContextTracker::matches_identity(self : ContextTracker, focus : SensorFocus, thread_key~ : Option[String] = None) -> Bool {
+  match self.last_identity {
+    Some(prev_id) => prev_id == context_identity_of(focus, thread_key)
+    None => false
+  }
+}
+
+///|
+pub fn ContextTracker::observe(self : ContextTracker, focus : SensorFocus, thread_key~ : Option[String] = None) -> Bool {
+  let identity = context_identity_of(focus, thread_key)
   let text = match focus.element {
     Some(el) => el.value.unwrap_or("")
     None => ""

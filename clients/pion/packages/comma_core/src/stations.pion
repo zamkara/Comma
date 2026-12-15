@@ -28,9 +28,15 @@ enum StationPurpose {
   ChatRead(String, Int, StationChatRead)
   // A message sent to a station chat: its conversation, its client request id.
   ChatSend(String, String)
+  // A runtime's update started or read (runtime_update.pion): the key it was asked under, the runtime.
+  RuntimeUpdate(String, String)
+  RuntimeStatus(String, String)
   // A followed station's event stream and its chats' read (station_activity.pion): the station, the pass.
   Events(String, Int)
   Rows(String, Int)
+  // A screen view's list of the station's screens, and a two-way stream (station_duplex.pion): its key.
+  ScreenList(String)
+  Duplex(String)
 }
 
 struct StationCall {
@@ -50,6 +56,10 @@ struct StationCall {
   // An event stream (`stations.stream`), and whether its head came.
   stream : Bool
   mut opened : Bool
+  // A two-way stream (`stations.duplex`): its writing side kept open, sent with only its own headers.
+  duplex : Bool
+  headers : Array[(String, String)]
+  timeout_ms : Int
 }
 
 ///|
@@ -75,6 +85,8 @@ pub struct StationsState {
   queue : Array[StationCall]
   asked : Map[Int, StationCall]
   profiles : Map[String, StationProfilesView]
+  // A runtime's update asked from a Task's failed turn (runtime_update.pion), by the key it was asked under.
+  runtime_updates : Map[String, RuntimeUpdateView]
   // A station chat's message sent from here: its message id there → the client request id it was sent under, so the
   // pending copy goes once the chat holds it (`sentAs`).
   sent_as : Map[String, String]
@@ -112,10 +124,15 @@ pub struct StationsState {
   relay_asked : Map[String, Bool]
   relay_carries : Map[Int, String]
   relay_gone : Map[String, Bool]
+  // The two-way streams (station_duplex.pion), by key, and their count of changes.
+  duplexes : Map[String, DuplexState]
+  mut duplex_ver : Int
+  // How many were opened: each one's own number, so an answer for one closed under its key reaches no other.
+  mut duplex_gen : Int
 }
 
 pub fn new_stations_state() -> StationsState {
-  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], asked: Map::new(), profiles: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new() }
+  StationsState::{ key: "", endpoint: "", opening: -1, me: None, me_reading: false, creds: Map::new(), creds_reading: Map::new(), refusing: Map::new(), queue: [], asked: Map::new(), profiles: Map::new(), runtime_updates: Map::new(), sent_as: Map::new(), outboxes: Map::new(), firsts: Map::new(), open: Map::new(), opens: 0, lists: Map::new(), lists_made: 0, mesh: false, listed: Map::new(), rehold: [], held: Map::new(), followed: Map::new(), attempts: 0, unwritten: Map::new(), write_timer: -1, always: false, always_held: Map::new(), always_seen: "", ver: 0, relays: Map::new(), relay_asked: Map::new(), relay_carries: Map::new(), relay_gone: Map::new(), duplexes: Map::new(), duplex_ver: 0, duplex_gen: 0 }
 }
 
 pub enum StationsReq {
@@ -129,6 +146,13 @@ pub enum StationsReq {
   List(String, Int, RequestMark)
   // A workspace's ticket for its socket through Salix (station_relay.pion): the workspace, its turn.
   Relay(String, Int, RequestMark)
+  // The station a computer runs, read to update a runtime there (runtime_update.pion): the update's key, workspace,
+  // runtime and language.
+  Device(String, String, String, String, RequestMark)
+  // The station a computer runs, read to view its screen (station_duplex.pion): the view's key and number.
+  ScreenDevice(String, Int, RequestMark)
+  // A Task's sandbox asked for its screen for a view of it (station_duplex.pion): the view's key and number.
+  SandboxScreen(String, Int, RequestMark)
 }
 
 fn Core::stations_start(self : Core, entries : Array[(String, String)]) -> Unit {
@@ -154,6 +178,7 @@ fn Core::stations_forget(self : Core) -> Unit {
     self.emit(Effect::MeshReset)
   }
   self.forget_station_activity()
+  self.duplex_forget()
   st.asked.clear()
   for conv in st.open.keys() {
     match st.open.get(conv) {
@@ -182,7 +207,21 @@ fn profiles_key(ws : String, station : String) -> String {
 ///|
 /// What is known of `station`'s profiles in `ws` (nothing until `ReadStationProfiles`).
 pub fn Core::station_profiles(self : Core, ws : String, station : String) -> Option[StationProfilesView] {
-  self.stations.profiles.get(profiles_key(ws, station))
+  let k = profiles_key(ws, station)
+  match self.stations.profiles.get(k) {
+    Some(v) => return Some(v)
+    None => ()
+  }
+  // Read only the requested station from the restored account documents. A preview never
+  // occupies the in-flight map, so it cannot suppress the actual mesh request.
+  match self.kept_json("task_profiles:" + k) {
+    Some(v) =>
+      match comma_protocol::decode_station_profiles(v, "$") {
+        Ok(profiles) => Some(StationProfilesView::{ loading: true, failed: "", profiles })
+        Err(_) => None
+      }
+    None => None
+  }
 }
 
 fn Core::read_station_profiles(self : Core, ws : String, station : String) -> Unit {
@@ -191,7 +230,7 @@ fn Core::read_station_profiles(self : Core, ws : String, station : String) -> Un
     Some(v) => if v.loading { return }
     None => ()
   }
-  let kept = match self.stations.profiles.get(k) {
+  let kept = match self.station_profiles(ws, station) {
     Some(v) => v.profiles
     None => []
   }
@@ -221,8 +260,21 @@ fn Core::start_station_task(self : Core, key : String, ws : String, text : Strin
   self.bump_starts()
 }
 
-fn Core::station_ask(self : Core, ws : String, station : String, method : String, path : String, body : Option[String], once_key : String, purpose : StationPurpose, stream~ : Bool = false) -> Unit {
-  self.stations.queue.push(StationCall::{ ws, station, method, path, body, once_key, purpose, issued: false, again: false, sent_with: "", stream, opened: false })
+fn Core::station_ask(
+  self : Core,
+  ws : String,
+  station : String,
+  method : String,
+  path : String,
+  body : Option[String],
+  once_key : String,
+  purpose : StationPurpose,
+  stream~ : Bool = false,
+  duplex~ : Bool = false,
+  headers~ : Array[(String, String)] = [],
+  timeout_ms~ : Int = comma_protocol::STATION_TIMEOUT_MS,
+) -> Unit {
+  self.stations.queue.push(StationCall::{ ws, station, method, path, body, once_key, purpose, issued: false, again: false, sent_with: "", stream, opened: false, duplex, headers, timeout_ms })
   self.stations_pump()
 }
 
@@ -299,13 +351,16 @@ fn Core::station_credential(self : Core, ws : String) -> Option[String] {
 }
 
 fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma_protocol::StationsMe) -> Unit {
-  let headers : Array[(String, String)] = [("accept", if call.stream { "text/event-stream" } else { "application/json" })]
-  match call.body {
-    Some(_) => headers.push(("content-type", "application/json"))
-    None => ()
-  }
-  if call.method != "GET" {
-    headers.push(("idempotency-key", if call.once_key != "" { call.once_key } else { self.random_id("once") }))
+  // (a two-way stream goes with its own headers only, as `duplex` sends them)
+  let headers : Array[(String, String)] = if call.duplex { call.headers.copy() } else { [("accept", if call.stream { "text/event-stream" } else { "application/json" })] }
+  if !call.duplex {
+    match call.body {
+      Some(_) => headers.push(("content-type", "application/json"))
+      None => ()
+    }
+    if call.method != "GET" {
+      headers.push(("idempotency-key", if call.once_key != "" { call.once_key } else { self.random_id("once") }))
+    }
   }
   // An enrolled station is dialed where the control plane says it is (its home relay and addresses); a computer's
   // station announces nothing and is in no list: it keeps to the control plane's first relay (`#linkTo`).
@@ -319,7 +374,11 @@ fn Core::station_send(self : Core, call : StationCall, cred : String, me : comma
   call.sent_with = cred
   self.stations.asked.set(id, call)
   let req = MeshAskRequest::{ link: comma_protocol::station_link(call.ws, call.station), station: call.station, relays, ips, credential: cred, method: call.method, path: call.path, headers, body: call.body }
-  self.emit(if call.stream { Effect::MeshStream(id, req, comma_protocol::STATION_TIMEOUT_MS) } else { Effect::MeshAsk(id, req, comma_protocol::STATION_TIMEOUT_MS) })
+  self.emit(if call.duplex { Effect::MeshDuplex(id, req, call.timeout_ms) } else if call.stream { Effect::MeshStream(id, req, call.timeout_ms) } else { Effect::MeshAsk(id, req, call.timeout_ms) })
+  match call.purpose {
+    StationPurpose::Duplex(key) => self.duplex_dispatched(key, id)
+    _ => ()
+  }
 }
 
 fn Core::stations_fail_all(self : Core, code : String, message : String) -> Unit {
@@ -347,6 +406,15 @@ fn Core::on_stations_http(self : Core, _gen : Int, req : StationsReq, r : HttpRe
     }
     StationsReq::List(ws, id, mark) => self.station_list_read(ws, id, mark, r, timed_out)
     StationsReq::Relay(ws, turn, mark) => self.on_station_relay_ticket(ws, turn, mark, r, timed_out)
+    StationsReq::Device(key, ws, runtime, lang, mark) => self.on_runtime_device(key, ws, runtime, lang, mark, r, timed_out)
+    StationsReq::ScreenDevice(key, gen, mark) => self.on_screen_device(key, gen, mark, r, timed_out)
+    StationsReq::SandboxScreen(key, gen, mark) =>
+    self.on_product_alive(mark, r, timed_out, fn(v : json::Json) {
+      match v.get("device_id") {
+        Some(json::Json::Str(d)) if d != "" && d.length() <= 256 => self.sandbox_answered(key, gen, Ok(d))
+        _ => self.sandbox_answered(key, gen, Err(("bad_response", "The sandbox named no device.")))
+      }
+    }, fn(e : comma_protocol::ApiError) { self.sandbox_answered(key, gen, Err((e.code, e.message))) })
     StationsReq::Credential(ws, mark) => {
       st.creds_reading.remove(ws)
       self.on_product_alive(mark, r, timed_out, fn(v : json::Json) {
@@ -411,9 +479,19 @@ fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
   if call.opened {
     match call.purpose {
       StationPurpose::Events(station, attempt) => self.followed_ended(station, attempt)
+      StationPurpose::Duplex(key) => self.duplex_ended(key, r)
       _ => ()
     }
     return
+  }
+  // (a two-way stream the station answered with no 200: its words came as its body)
+  match (call.purpose, r) {
+    (StationPurpose::Duplex(key), MeshResult::MeshAnswered(status, _, _)) => {
+      st.refusing.remove(comma_protocol::station_link(call.ws, call.station))
+      self.duplex_refused(key, status)
+      return
+    }
+    _ => ()
   }
   let link = comma_protocol::station_link(call.ws, call.station)
   match r {
@@ -439,6 +517,10 @@ fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
     if call.issued || call.again || st.refusing.get(link) is Some(_) {
       st.refusing.set(link, true)
       self.station_answered(call, Err((code, message)))
+    } else if !self.call_resendable(call) {
+      // (not sent again, but the credential it was refused goes, so the next ask takes one issued afresh)
+      self.forget_credential(call)
+      self.station_answered(call, Err((code, message)))
     } else {
       // The kept one goes, and the request waits for one issued afresh.
       st.creds.remove(call.ws)
@@ -449,7 +531,10 @@ fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
     // A credential the station says expired: the kept one goes, and the request waits for one issued afresh, which
     // the link takes (renewed on the connection) before the request goes again; once.
     MeshResult::MeshFailed(code, message) =>
-    if code == "credential_expired" && !call.again {
+    if code == "credential_expired" && !self.call_resendable(call) {
+      self.forget_credential(call)
+      self.station_answered(call, Err((code, message)))
+    } else if code == "credential_expired" && !call.again {
       match st.creds.get(call.ws) {
         Some((c, _)) => if c == call.sent_with { st.creds.remove(call.ws) }
         None => ()
@@ -463,6 +548,22 @@ fn Core::on_mesh_done(self : Core, id : Int, r : MeshResult) -> Unit {
   }
 }
 
+// (the credential `call` went with, where it is still the one kept)
+fn Core::forget_credential(self : Core, call : StationCall) -> Unit {
+  match self.stations.creds.get(call.ws) {
+    Some((c, _)) => if c == call.sent_with { self.stations.creds.remove(call.ws) }
+    None => ()
+  }
+}
+
+// (a debug action whose body went is never sent again: installing twice is not asked)
+fn Core::call_resendable(self : Core, call : StationCall) -> Bool {
+  match call.purpose {
+    StationPurpose::Duplex(key) => self.duplex_resendable(key)
+    _ => true
+  }
+}
+
 /// A station's answer (its JSON) to `call`, or why there is none.
 fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json, (String, String)]) -> Unit {
   match call.purpose {
@@ -471,6 +572,14 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
     // (a stream that could not open: its pass is over)
     StationPurpose::Events(station, attempt) => self.followed_ended(station, attempt)
     StationPurpose::Rows(station, attempt) => self.followed_rows_read(station, attempt, r)
+    StationPurpose::ScreenList(key) => self.screen_listed(key, r)
+    StationPurpose::Duplex(key) =>
+    match r {
+      Ok(_) => self.duplex_fail(key, "bad_response", "")
+      Err((code, message)) => self.duplex_fail(key, if code == "machine_offline" { "unreachable" } else { code }, message)
+    }
+    StationPurpose::RuntimeUpdate(key, runtime) => self.runtime_update_answered(key, call.station, runtime, false, r)
+    StationPurpose::RuntimeStatus(key, runtime) => self.runtime_update_answered(key, call.station, runtime, true, r)
     StationPurpose::Profiles(ws, station) => {
       let k = profiles_key(ws, station)
       let kept = match self.stations.profiles.get(k) {
@@ -480,7 +589,10 @@ fn Core::station_answered(self : Core, call : StationCall, r : Result[json::Json
       let view = match r {
         Ok(v) =>
         match comma_protocol::decode_station_profiles(v, "$") {
-          Ok(ps) => StationProfilesView::{ loading: false, failed: "", profiles: ps }
+          Ok(ps) => {
+            self.keep_station_profiles(k, ps)
+            StationProfilesView::{ loading: false, failed: "", profiles: ps }
+          }
           Err(_) => StationProfilesView::{ loading: false, failed: "bad_response", profiles: kept }
         }
         Err((code, _)) => StationProfilesView::{ loading: false, failed: code, profiles: kept }

@@ -1434,6 +1434,8 @@ export const commaClientSettingsSchema = z
     peopleEnabled: z.boolean().default(false),
     // Debug: shows personal cloud meeting bot settings, invite actions, and active bot bar.
     personalMeetingBotEnabled: z.boolean().default(false),
+    // Debug: Quick Control Computer's shortcut, menu-bar item and overlay (macOS).
+    quickControlComputerEnabled: z.boolean().default(false),
     // Reaches this person's own computers over the mesh, which their screens' cards and views need: on by default, off
     // or through Salix alone (`salix`, to test that path) in Settings › Debug. Read when the app starts.
     computerMesh: z.enum(["off", "on", "salix"]).default("on"),
@@ -1442,6 +1444,9 @@ export const commaClientSettingsSchema = z
     meetingSmartSummary: z.boolean().default(true),
     // Plays a sound when a request from another person arrives.
     requestSound: z.boolean().default(true),
+    // `/new-task` makes the Task with the choices remembered on this device (`comma.newTaskChoice`) instead of asking
+    // on its card each time; the card asks again when a remembered choice is gone.
+    slashNewTaskRemember: z.boolean().default(false),
     openCommaShortcut: globalShortcutBindingSchema.default(defaultOpenCommaShortcut),
     pointToAskShortcut: globalShortcutBindingSchema.default(defaultPointToAskShortcut),
     // Null: the platform's own, a double tap of ⌘ (Ctrl on Windows).
@@ -1486,11 +1491,13 @@ export const commaClientSettingsPatchSchema = z
     voiceLabsEnabled: z.boolean().optional(),
     peopleEnabled: z.boolean().optional(),
     personalMeetingBotEnabled: z.boolean().optional(),
+    quickControlComputerEnabled: z.boolean().optional(),
     computerMesh: z.enum(["off", "on", "salix"]).optional(),
     meetingStartRecording: z.enum(["reminder", "auto"]).optional(),
     meetingHideRecorder: z.boolean().optional(),
     meetingSmartSummary: z.boolean().optional(),
     requestSound: z.boolean().optional(),
+    slashNewTaskRemember: z.boolean().optional(),
     openCommaShortcut: globalShortcutBindingSchema.optional(),
     pointToAskShortcut: globalShortcutBindingSchema.optional(),
     quickChatShortcut: quickChatShortcutSchema.nullable().optional(),
@@ -4152,10 +4159,13 @@ const fileDownloadFileNameSchema = z
     `Expected a saved-download name no larger than ${fileDownloadMaxFileNameBytes} UTF-8 bytes.`
   );
 
+const fileDownloadRelativeDirSchema = z.string().trim().min(1).max(2048);
+
 export const filesSaveDownloadInputSchema = z
   .object({
     content: fileDownloadContentSchema,
     fileName: fileDownloadFileNameSchema,
+    relativeDir: fileDownloadRelativeDirSchema.optional(),
   })
   .strict();
 
@@ -6988,17 +6998,6 @@ export const proactivityStateSchema = z
     filesAndFoldersScope: z.literal("electron_main"),
     /** Proactivity never asks for Screen Recording. */
     screenRecordingRequested: z.literal(false),
-    mutedApps: z
-      .array(
-        z
-          .object({
-            bundleId: z.string().max(255),
-            appName: z.string().max(160),
-            mutedUntilMs: z.number().int().nonnegative(),
-          })
-          .strict()
-      )
-      .max(64),
     allowlistedPasteApps: z
       .array(
         z
@@ -7044,7 +7043,6 @@ export const offProactivityState: ProactivityState = {
   accessibilityGranted: false,
   filesAndFoldersScope: "electron_main",
   screenRecordingRequested: false,
-  mutedApps: [],
   allowlistedPasteApps: [],
   todayStats: { shownCount: 0, dailyShowLimit: 8, t1Calls: 0, dailyT1Limit: 120 },
   authEpoch: 0,
@@ -7066,7 +7064,7 @@ export const proactivityStateCapability = defineNativeCapability({
   permission: "proactivity.read",
   sessionAdmission: "local_only",
   sessionAdmissionRationale:
-    "Reads this device's sensor status, mutes and daily counters; no Session state or screen text.",
+    "Reads this device's sensor status and daily counters; no Session state or screen text.",
   webFallback: offProactivityState,
 });
 export const proactivityStateChangedEvent = defineNativeEvent({
@@ -7084,25 +7082,6 @@ export const proactivityStateLeaf = defineNativeState({
   subscribe: proactivityStateChangedEvent,
 });
 const proactivityOkSchema = z.object({ ok: z.boolean() }).strict();
-export const proactivityUnmuteAppCapability = defineNativeCapability({
-  bridge: { method: "unmuteApp", namespace: "proactivity" },
-  channel: "comma:proactivity:unmute-app",
-  handler: {
-    exportName: "ProactivityProvider",
-    member: "unmuteApp",
-    module: "../../../apps/electron/src/main/proactivity/proactivity-service",
-    provider: "proactivity",
-  },
-  id: "proactivity.unmuteApp",
-  input: z.object({ bundleId: z.string().min(1).max(255) }).strict(),
-  mock: { ok: false },
-  output: proactivityOkSchema,
-  permission: "proactivity.control",
-  sessionAdmission: "local_only",
-  sessionAdmissionRationale:
-    "Lifts a local per-app mute Main keeps in memory; no Session state.",
-  webFallback: { ok: false },
-});
 export const proactivityOpenAccessibilityPermissionCapability = defineNativeCapability({
   bridge: { method: "openAccessibilityPermission", namespace: "proactivity" },
   channel: "comma:proactivity:open-accessibility-permission",
@@ -8547,6 +8526,7 @@ export const synchronicitySaveDownloadInputSchema = z
     path: z.string().min(1),
     /** `newest` (default), `strict`, or `origin=<id>`. */
     policy: z.string().optional(),
+    relativeDir: fileDownloadRelativeDirSchema.optional(),
     space: z.string().min(1),
   })
   .strict();
@@ -9551,7 +9531,6 @@ export const nativeCapabilityRegistry = [
   meetingPresenceStateCapability,
   meetingPresenceIconCapability,
   proactivityStateCapability,
-  proactivityUnmuteAppCapability,
   proactivityOpenAccessibilityPermissionCapability,
   proactivityPreviewFileCardCapability,
   proactivityPickExcludedAppCapability,

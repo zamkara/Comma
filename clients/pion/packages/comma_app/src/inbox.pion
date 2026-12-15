@@ -41,9 +41,12 @@ pub fn toolbar_icon_button(parent : view::View, icon : String, label : () -> Str
     .shrink(view::Live::Is(0.0))
     .lines_up(view::Live::Is(Some(view::Along::Middle)))
     .lies_along(view::Live::Is(view::Lies::Middle))
-    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); if on() { c.bg_tertiary } else { c.fg_button } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) })
+    // (under the pointer its glyph lit text-primary; held its ground one step deeper, bg-tertiary, and its face sunk as a
+    // flat Button's: a mouse's press is never a scale)
+    let hand = comma_ui::hand(b)
+    comma_ui::face(b, fn() { comma_tokens::radius_full }, fn() { let c = comma_ui::colors(); if on() { c.bg_tertiary } else { hand.ground(c.fg_button, c.fg_button, c.bg_tertiary) } }, edge=fn() { (comma_tokens::border_width_default, comma_ui::colors().border_primary) }, shadow=fn() { comma_ui::elevation(comma_tokens::shadow_xs, comma_tokens::shadow_dark_xs) }, insets=fn() { hand.sink() })
     comma_ui::press_scale(b, comma_tokens::motion_scale_tactile_pressed)
-    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { c.markdown_icon_primary } })
+    let _ = comma_ui::icon_node(b, ic(icon), comma_tokens::space_lg, fn() { let c = comma_ui::colors(); if on() { c.text_primary } else { hand.ink(c.markdown_icon_primary, c.text_primary) } })
   })
 }
 
@@ -1071,7 +1074,9 @@ pub fn inbox_rail(
                 })
               }
               Some(InboxWindowRow::DayHead(d, first)) => {
-                let _ = row.padding(view::Live::Is((comma_tokens::space_md, if first { comma_tokens::space_lg } else { comma_tokens::space_lg }, comma_tokens::space_md, comma_tokens::space_md)))
+                // (InboxList.tsx: the heading's own `px-md` inside the list's `px-md`; this row's padding said again whole,
+                // so both of them here)
+                let _ = row.padding(view::Live::Is((comma_tokens::space_md + comma_tokens::space_md, if first { comma_tokens::space_lg } else { comma_tokens::space_lg }, comma_tokens::space_md + comma_tokens::space_md, comma_tokens::space_md)))
                 let _ = words_node(row, fn() { day_label(d) }, inbox_role(), fn() { comma_ui::colors().text_quaternary }, weight=comma_tokens::weight_medium)
               }
               Some(InboxWindowRow::ReqItem(t, sent, rid)) => {
@@ -1233,6 +1238,7 @@ pub fn inbox_page(parent : view::View, f : Frame, dialogs~ : Bool = true) -> Uni
     let _ = parent.box(fn(d : view::View) -> Unit {
       let _ = d.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), None, None)).width(view::Live::Is(Some(0.0))).height(view::Live::Is(Some(0.0))).points(view::Live::Is(false))
       send_to_dialog(f.layer, m)
+      share_image_dialog(f.layer, m)
       share_dialog(f.layer, m)
     })
   }
@@ -1332,7 +1338,7 @@ pub fn conversation_pane(parent : view::View, f : Frame, id : String, stepper~ :
     // (the drop's overlay over the whole conversation while files are held over it)
     let _ = page.box(fn(ov : view::View) -> Unit {
       let _ = ov.over(view::Live::Is(true), edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(view::Live::Is(false))
-      let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { en_zh("They go with your next message", "它们会随下一条消息发送") })
+      let _ = comma_ui::drop_overlay_node(ov, fn() { held.get() }, fn() { msg("ui_ai_drop_anything_here") }, fn() { msg("chat_attachments_go_with_next") })
     })
   })
 }

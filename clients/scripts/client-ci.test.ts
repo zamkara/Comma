@@ -233,6 +233,7 @@ describe("client CI CLI", () => {
       ".github/workflows/ios-testflight.yml",
       ".github/workflows/client-checks.yml",
       ".github/actions/setup-apple-build/action.yml",
+      ".github/scripts/lanes.sh",
     ];
     for (const input of inputs) {
       expect(appleCiChanged([input])).toBe(true);
@@ -314,6 +315,7 @@ describe("client CI CLI", () => {
       ".github/scripts/public_mirror.py",
       ".github/actions/setup-pinned-node/action.yml",
       ".github/actions/setup-android/action.yml",
+      ".github/scripts/lanes.sh",
       "package.json",
       "pnpm-lock.yaml",
     ])
@@ -401,6 +403,36 @@ describe("client CI CLI", () => {
     expect(clientBuildChanged(["clients/packages/ui/src/button.tsx"])).toBe(true);
     expect(clientBuildChanged(["pnpm-lock.yaml"])).toBe(true);
     expect(clientBuildChanged([".github/actions/r2-artifact/transfer.sh"])).toBe(true);
+  });
+
+  it("runs the browser jobs and the website smoke, not builds, for the Chromium installer", () => {
+    const files = [".github/scripts/install-playwright-chromium.sh"];
+    expect(clientCiChanged(files)).toBe(true);
+    expect(websiteChanged(files)).toBe(true);
+    expect(clientBuildChanged(files)).toBe(false);
+    expect(electronCiChanged(files)).toBe(false);
+  });
+
+  it("runs only the browser jobs, the website smoke and Workflow Checks for the Chromium installer", () => {
+    const files = [".github/scripts/install-playwright-chromium.sh"];
+    for (const pullRequest of [true, false]) {
+      expect(clientCiOutputs(files, { pullRequest })).toMatchObject({
+        client: true,
+        website: true,
+        workflows: true,
+        computer_use: false,
+        electron: false,
+        synch: false,
+        apple: false,
+        android: false,
+      });
+    }
+    expect(clientCiOutputs(files, { scope: "build" })).toMatchObject({
+      client: false,
+      electron: false,
+      apple: false,
+      android: false,
+    });
   });
 
   it("routes website edits separately from client E2E and builds", () => {

@@ -14,10 +14,10 @@ import "proc"
 pub let MAX_PENDING_DOWNLOADS : Int = 64
 pub let PENDING_DOWNLOAD_MS : Int64 = 3600000L // 1 hour
 
-pub let STAT_PROBE_TIMEOUT_MS : Int64 = 30L
+pub let STAT_PROBE_TIMEOUT_MS : Int64 = 100L
 pub let SPOTLIGHT_TIMEOUT_MS : Int64 = 80L
 pub let SPOTLIGHT_MAX_RESULTS : Int = 4
-pub let THUMBNAIL_TIMEOUT_MS : Int64 = 30L
+pub let THUMBNAIL_TIMEOUT_MS : Int64 = 200L
 pub let THUMBNAIL_SIZE : Int = 144
 pub let THUMBNAIL_MAX_CONCURRENT : Int = 2
 pub let THUMBNAIL_MAX_SOURCE_BYTES : Int64 = 20971520L // 20 MiB
@@ -59,6 +59,9 @@ fn screenshot_prefixes() -> Array[String] {
     "shottr",
     "xnip",
     "snipaste",
+    "ishot",
+    "pixpin",
+    "snip",
     "wechat",
     "wxwork",
     "截屏",
@@ -67,6 +70,8 @@ fn screenshot_prefixes() -> Array[String] {
     "螢幕截圖",
     "微信截图",
     "企业微信截图",
+    "qq截图",
+    "飞书截图",
     "スクリーンショット",
     "스크린샷",
   ]
@@ -291,25 +296,101 @@ pub fn DownloadsIntentTracker::on_event(
   }
 }
 
-pub fn on_screenshot_dir_event(
+/// A desktop screenshot's file not there yet or still empty is looked at once more after this long
+/// (`SCREENSHOT_RETRY_MS`, #7559): the tool that saves it may name it before it writes it.
+pub let SCREENSHOT_RETRY_MS : Int64 = 150L
+
+///|
+/// The screenshot folder's watch (`admitWhenPresent`, file-intent-watchers.ts #7559): a screenshot's name enters the
+/// pool once its file is there with some bytes; a file not there yet, or empty, is looked at once more after
+/// `SCREENSHOT_RETRY_MS`, and then left. `stop` cancels every look still waiting.
+pub struct ScreenshotIntentWatch {
+  set_timer : (Int64, () -> Unit) -> (() -> Unit)
+  retries : Array[(Int, () -> Unit)]
+  mut next_retry : Int
+  mut stopped : Bool
+}
+
+///|
+pub fn ScreenshotIntentWatch::new(set_timer : (Int64, () -> Unit) -> (() -> Unit)) -> ScreenshotIntentWatch {
+  ScreenshotIntentWatch::{ set_timer, retries: [], next_retry: 0, stopped: false }
+}
+
+fn screenshot_ready(stat : Option[HotFileStat]) -> Bool {
+  match stat {
+    Some(s) => s.size_bytes != 0L
+    None => false
+  }
+}
+
+///|
+/// A name seen in the screenshot folder `dir`: `on_file` gets its path once it is a screenshot whose file is there
+/// with some bytes, now or at the one retry.
+pub fn ScreenshotIntentWatch::on_event(
+  self : ScreenshotIntentWatch,
   dir : String,
   raw_name : String,
   custom_prefix : Option[String],
   stat_probe : (String) -> Option[HotFileStat],
-) -> Option[String] {
-  if !is_screenshot_file_name(raw_name, custom_prefix~) {
-    return None
+  on_file : (String) -> Unit,
+) -> Unit {
+  if self.stopped || !is_screenshot_file_name(raw_name, custom_prefix~) {
+    return
   }
   let full = dir + "/" + proactivity_basename(raw_name)
-  match stat_probe(full) {
-    Some(_) => Some(full)
-    None => None
+  if screenshot_ready(stat_probe(full)) {
+    on_file(full)
+    return
+  }
+  self.next_retry += 1
+  let id = self.next_retry
+  let cancel = (self.set_timer)(SCREENSHOT_RETRY_MS, fn() {
+    for i in 0..<self.retries.length() {
+      if self.retries[i].0 == id {
+        let _ = self.retries.remove(i)
+        break
+      }
+    }
+    if !self.stopped && screenshot_ready(stat_probe(full)) {
+      on_file(full)
+    }
+  })
+  self.retries.push((id, cancel))
+}
+
+///|
+/// Retries still waiting.
+pub fn ScreenshotIntentWatch::waiting(self : ScreenshotIntentWatch) -> Int {
+  self.retries.length()
+}
+
+///|
+/// The watch ends: no retry runs after it.
+pub fn ScreenshotIntentWatch::stop(self : ScreenshotIntentWatch) -> Unit {
+  self.stopped = true
+  let waiting = self.retries.copy()
+  self.retries.clear()
+  for r in waiting {
+    (r.1)()
   }
 }
 
 // ============================================================================
 // 2. File Probes & Spotlight Prewarm (1:1 with file-probes.ts + spotlight-prewarm.ts)
 // ============================================================================
+
+///|
+/// How long a thumbnail may take (`createThumbnailProbe`'s deadline, #7559): `THUMBNAIL_TIMEOUT_MS`, or less when the
+/// caller has less left; 0 or less: no thumbnail is read.
+pub fn thumbnail_deadline_ms(timeout_ms : Option[Int64]) -> Int64 {
+  match timeout_ms {
+    None => THUMBNAIL_TIMEOUT_MS
+    Some(t) => {
+      let t = if t < 0L { 0L } else { t }
+      if t < THUMBNAIL_TIMEOUT_MS { t } else { THUMBNAIL_TIMEOUT_MS }
+    }
+  }
+}
 
 pub fn is_thumbnail_candidate(ext : String) -> Bool {
   let e = proactivity_ascii_lower(ext)
@@ -639,6 +720,33 @@ pub fn macos_read_screencapture_default(w : World, key : String) -> Option[Strin
     }
     None => None
   }
+}
+
+///|
+/// The screenshot folder and name the person set (`com.apple.screencapture`'s `location` and `name`, read as
+/// file-intent-watchers.ts reads them): `location` with a leading `~` made `home`, when it is a folder, else
+/// `fallback` (`~/Desktop`); `name` trimmed, as the prefix of a screenshot's name, when there is one.
+pub fn screenshot_folder(
+  location : Option[String],
+  name : Option[String],
+  home : String,
+  fallback : String,
+  is_dir : (String) -> Bool,
+) -> (String, Option[String]) {
+  let dir = match location {
+    Some(l) => {
+      let t = l.trim().to_string()
+      let p = if t == "~" || t.starts_with("~/") { home + t.slice(1, t.length()).to_string() } else { t }
+      let p = if p.length() > 1 && p.ends_with("/") { p.slice(0, p.length() - 1).to_string() } else { p }
+      if p.starts_with("/") && is_dir(p) { p } else { fallback }
+    }
+    None => fallback
+  }
+  let prefix = match name {
+    Some(n) if n.trim().to_string() != "" => Some(n.trim().to_string())
+    _ => None
+  }
+  (dir, prefix)
 }
 
 pub fn macos_spotlight_probe(w : World, home_directory : String, query : String) -> LaneFSpotlightResult {
@@ -1050,10 +1158,26 @@ struct VerifiedLocalDoc {
   stat : LocalDocStat
 }
 
+///|
+/// What the document read takes of a pool entry (`Pick<HotFile, "path" | "lastSeenMs" | "openedAtMs" | "t0SeenMs">`):
+/// plain values, so it crosses to the worker that reads.
+#derive(Eq)
+pub struct LocalDocCandidate {
+  pub path : String
+  pub last_seen_ms : Int64
+  pub opened_at_ms : Option[Int64]
+  pub t0_seen_ms : Option[Int64]
+}
+
+///|
+pub fn local_doc_candidate(f : HotFile) -> LocalDocCandidate {
+  LocalDocCandidate::{ path: f.path, last_seen_ms: f.last_seen_ms, opened_at_ms: f.opened_at_ms, t0_seen_ms: f.t0_seen_ms }
+}
+
 /// Collects up to 2 authorized, non-sensitive, non-hardlinked, materialized local text/markdown/csv docs
 /// under user-consented roots, with TOCTOU verification and redaction.
 pub fn collect_authorized_local_docs(
-  files : Array[HotFile],
+  files : Array[LocalDocCandidate],
   roots : () -> Array[String],
   now_ms : Int64,
   aborted : () -> Bool,
@@ -1061,7 +1185,7 @@ pub fn collect_authorized_local_docs(
 ) -> Array[LocalDoc] {
   let consent = roots()
   // Sort descending by last_seen_ms
-  let sorted : Array[HotFile] = []
+  let sorted : Array[LocalDocCandidate] = []
   for f in files {
     sorted.push(f)
   }
@@ -1075,7 +1199,7 @@ pub fn collect_authorized_local_docs(
     sorted[j + 1] = key
   }
   let seen : Map[String, Bool] = Map::new()
-  let candidates : Array[HotFile] = []
+  let candidates : Array[LocalDocCandidate] = []
   for f in sorted {
     if candidates.length() >= 8 {
       break

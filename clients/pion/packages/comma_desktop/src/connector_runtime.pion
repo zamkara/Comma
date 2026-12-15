@@ -209,23 +209,62 @@ pub fn drop_stable_device_id(data_dir : String, workspace_id : String) -> Unit {
 /// (`inherit`) has it in the Electron app's place alone (`inherited_computer_use_path`), and that path is given whether
 /// the file is there or not: given none, Station looks for one itself and could run a copy from elsewhere; given this
 /// one, a missing file is Computer Use unavailable.
+fn mac_computer_use_app_path(path : String) -> String {
+  let mut p = path
+  while p.length() > 1 && p.code_unit_at(p.length() - 1) == 0x2F {
+    p = p.slice(0, p.length() - 1)
+  }
+  let suffix = "/Contents/MacOS/CommaComputerUseDaemon"
+  if p.ends_with(".app" + suffix) {
+    return p.slice(0, p.length() - suffix.length())
+  }
+  if p.ends_with(".app") { p } else { "" }
+}
+
 pub fn resolve_bundled_computer_use_helper(
   resources : String,
   os : DesktopOs,
   exists : (String) -> Bool,
   env_override~ : String = "",
   inherit~ : Bool = false,
+  darwin_major~ : Option[Int] = None,
 ) -> String {
-  if os != DesktopOs::Windows || (resources == "" && env_override == "") {
+  if resources == "" && env_override == "" {
     return ""
   }
-  if inherit {
-    return if env_override != "" { env_override } else { inherited_computer_use_path(resources) }
-  }
-  let cands = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, env_override, resources, "", "", inherit~)
-  match probe_helper(Helper::ComputerUse, DesktopOs::Windows, cands, exists) {
-    HelperState::Found(p) => p
-    HelperState::Missing(_) => ""
+  match os {
+    DesktopOs::Windows => {
+      if inherit {
+        return if env_override != "" { env_override } else { inherited_computer_use_path(resources) }
+      }
+      let cands = helper_candidates(Helper::ComputerUse, DesktopOs::Windows, env_override, resources, "", "", inherit~)
+      match probe_helper(Helper::ComputerUse, DesktopOs::Windows, cands, exists) {
+        HelperState::Found(p) => p
+        HelperState::Missing(_) => ""
+      }
+    }
+    DesktopOs::MacOS => {
+      let raw = helper_candidates(Helper::ComputerUseDaemon, DesktopOs::MacOS, env_override, resources, "", "", inherit~)
+      let cands : Array[String] = []
+      for c in raw {
+        if mac_computer_use_app_path(c) != "" {
+          cands.push(c)
+        }
+      }
+      let check = fn(p : String) -> Bool {
+        let app = mac_computer_use_app_path(p)
+        if p.ends_with(".app") || p.ends_with(".app/") {
+          exists(app + "/Contents/MacOS/CommaComputerUseDaemon")
+        } else {
+          exists(p)
+        }
+      }
+      match probe_helper(Helper::ComputerUseDaemon, DesktopOs::MacOS, cands, check, darwin_major~) {
+        HelperState::Found(p) => mac_computer_use_app_path(p)
+        HelperState::Missing(_) => ""
+      }
+    }
+    DesktopOs::Linux => ""
   }
 }
 
@@ -242,7 +281,9 @@ pub fn build_instance_config_json(
   proxy : Option[String],
   mesh~ : Bool,
   synch_data_dir~ : String,
+  runtime_root~ : String = "",
   computer_use_helper_app~ : String = "",
+  client_control~ : (String, String) = ("", ""),
 ) -> String {
   let effective_scope = if token.station_device_cutover {
     comma_protocol::LOCAL_FILE_READ_SCOPE
@@ -274,11 +315,15 @@ pub fn build_instance_config_json(
     conn_pairs.push(("mesh", json::Json::Bool(true)))
   }
   // (what the station adds to every command an Agent runs here: only the app's own keys, as Electron writes them:
-  // `SYNCH_DATA_DIR`, this computer's Drive node, for the `synch` in `bin_dir` (`COMMA_CLIENT_CONTROL_*` not carried:
-  // this app serves no client control). The mint answer's `env` (`SALIX_SERVER`, `SALIX_CONNECTOR_TOKEN`) never goes
+  // `SYNCH_DATA_DIR`, this computer's Drive node, for the `synch` in `bin_dir`, and this app's client control, where the
+  // station reaches the MCP servers it serves (`client_mcp`: Blender, blender_serve.pion). The mint answer's `env` (`SALIX_SERVER`, `SALIX_CONNECTOR_TOKEN`) never goes
   // here: the station connects with `connector.server` and `connector.connector_token`, and this device's credential
   // is no command's to read)
   let env_pairs : Array[(String, json::Json)] = []
+  if client_control.0 != "" {
+    env_pairs.push(("COMMA_CLIENT_CONTROL_TOKEN", comma_protocol::jstr(client_control.1)))
+    env_pairs.push(("COMMA_CLIENT_CONTROL_URL", comma_protocol::jstr(client_control.0)))
+  }
   if synch_data_dir != "" {
     env_pairs.push(("SYNCH_DATA_DIR", comma_protocol::jstr(synch_data_dir)))
   }
@@ -287,6 +332,8 @@ pub fn build_instance_config_json(
     ("bin_dir", comma_protocol::jstr(bin_dir)),
     ("env", comma_protocol::jobj(env_pairs)),
   ]
+  // The station exports <runtime_root>/computer-use to the shared Swift daemon.
+  if runtime_root != "" { elec_pairs.push(("runtime_root", comma_protocol::jstr(runtime_root))) }
   if computer_use_helper_app != "" {
     elec_pairs.push(("computer_use_helper_app", comma_protocol::jstr(computer_use_helper_app)))
   }
@@ -326,6 +373,8 @@ pub struct WorkspaceConnectorRuntime {
   pub mut synch_bin : String
   pub synch_data_dir : String
   pub computer_use_helper_app : String
+  // This app's client control (its URL and bearer), "" while it serves none
+  pub mut client_control : (String, String)
   // Whether each connection's file says `mesh` (`build_instance_config_json`): as the core's `own_computers()` was
   // when the last credential came (`StationCmd::DeviceMesh`); on until told, as Electron's default is
   pub mut mesh : Bool
@@ -363,6 +412,7 @@ pub fn WorkspaceConnectorRuntime::new(
     bin_dir,
     root_dir,
     computer_use_helper_app,
+    client_control: ("", ""),
     mesh: true,
     drive_grants,
     device_name,
@@ -625,8 +675,9 @@ pub fn WorkspaceConnectorRuntime::apply_token(
         bin,
         self.root_dir,
         proxy,
-        computer_use_helper_app=self.computer_use_helper_app,
+        runtime_root=self.data_dir, computer_use_helper_app=self.computer_use_helper_app,
         synch_data_dir=if drive { self.synch_data_dir } else { "" },
+        client_control=self.client_control,
         mesh=self.mesh,
       )
       if fs_write_atomic(cfg_path, json_text, mode_0600=true) { Ok(cfg_path) } else { Err("write_instance_config_failed") }
@@ -835,8 +886,9 @@ fn WorkspaceConnectorRuntime::rewrite_instance(self : WorkspaceConnectorRuntime,
     bin,
     self.root_dir,
     slot.proxy,
-    computer_use_helper_app=self.computer_use_helper_app,
+    runtime_root=self.data_dir, computer_use_helper_app=self.computer_use_helper_app,
     synch_data_dir=if drive { self.synch_data_dir } else { "" },
+    client_control=self.client_control,
     mesh=self.mesh,
   )
   fs_write_atomic(connector_instance_config_path(self.station_data_dir, workspace_id), json_text, mode_0600=true)

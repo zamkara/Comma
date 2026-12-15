@@ -71,14 +71,27 @@ defmodule SalixIM.Provider do
       requests = SalixIM.TaskExecution.requests(scope, context)
 
       with {:ok, connects} <- list_connects_in_scope(scope, requests) do
-        members = for %{"member_only" => true, "provider" => provider} <- connects, do: provider
+        non_member_providers =
+          for %{"provider" => provider} = connect <- connects,
+              connect["member_only"] != true,
+              do: provider
+
+        member_only_providers =
+          for %{"member_only" => true, "provider" => provider} <- connects,
+              provider not in non_member_providers,
+              do: provider
 
         manuals =
           connects
           |> Enum.map(& &1["provider"])
           |> Enum.uniq()
           |> Enum.flat_map(fn provider ->
-            case manual_with_requests(provider, scope, requests, provider in members) do
+            case manual_with_requests(
+                   provider,
+                   scope,
+                   requests,
+                   provider in member_only_providers
+                 ) do
               {:ok, manual} -> [{provider, manual}]
               _ -> []
             end
@@ -136,17 +149,18 @@ defmodule SalixIM.Provider do
 
   defp member_connect_id(provider), do: provider <> "-member"
 
-  # The member connect of `provider` the Agent of `scope` may use: the Group
-  # has no stored connect of the provider (deleted ones aside), the Agent
+  # The member connect of `provider` the Agent of `scope` may use: the Agent
   # would see a Group connect of it (the Router or a Worker), and the Group
-  # has a member's sign-in with the organization's app. Who may act as the
-  # member is decided when the call resolves their token.
+  # has a member's sign-in with the organization's app (`tenant_oauth_app`).
+  # When the Group also has a stored bot connect of `provider`, both coexist:
+  # the bot connect serves as the bot and `<provider>-member` serves strictly
+  # as the signed-in member. Who may act as the member is decided when the
+  # call resolves their token.
   defp member_connect(scope, provider) do
     with {:ok, port} <- Map.fetch(@member_account_ports, provider),
          true <- external_provider_visible?(scope, provider),
          {:ok, group} <- GroupDirectory.get_group(scope.group_id, scope.tenant_id),
          true <- group_connect_agent?(scope, group),
-         {:ok, []} <- ProviderConnects.list_group_im_connects(scope.group_id, provider),
          true <- port.member_connect?(scope.group_id) do
       {:ok,
        %{
@@ -210,9 +224,15 @@ defmodule SalixIM.Provider do
         platform,
         scope,
         requests,
-        Map.has_key?(@member_account_ports, platform) and
-          match?({:ok, _}, member_connect(scope, platform))
+        member_only_manual?(platform, scope, requests)
       )
+
+  defp member_only_manual?(platform, scope, requests) do
+    Map.has_key?(@member_account_ports, platform) and
+      match?({:ok, _}, member_connect(scope, platform)) and
+      match?({:ok, []}, ProviderConnects.list_group_im_connects(scope.group_id, platform)) and
+      not Enum.any?(requests, &(&1["provider"] == platform))
+  end
 
   # A provider served only by its member connect lists only the member's
   # operations.
@@ -423,23 +443,6 @@ defmodule SalixIM.Provider do
   end
 
   @doc """
-  The activation's passive sources: staged `no_wake` inputs that rode in
-  with another input that woke the activation, such as a finished meeting's
-  `meeting.completed` context (`SalixAgent.InternalSession.passive_source_ids/2`).
-  They ask for nothing, so they neither grant nor restrict what the
-  activation may do. Only a Router or Session tool call names them; a CMFT
-  call names none.
-  """
-  @spec passive_source_ids(map()) :: [String.t()]
-  def passive_source_ids(context) when is_map(context) do
-    (context["passive_source_message_ids"] || context[:passive_source_message_ids])
-    |> List.wrap()
-    |> Enum.filter(&(is_binary(&1) and &1 != ""))
-  end
-
-  def passive_source_ids(_context), do: []
-
-  @doc """
   The origin a send without an explicit destination defaults to: the
   `"reply_origin"` of a call that bound the acting person apart (the CMFT MCP
   gateway; `nil` when its reply sources name no single destination, so the
@@ -530,26 +533,18 @@ defmodule SalixIM.Provider do
 
       "lark" ->
         call_external(scope, connect_id, "lark", api, params, fn connect ->
-          with :ok <-
-                 SalixIM.Provider.Lark.MeetingActivationAuthorization.authorize(
-                   scope,
-                   connect,
-                   api,
-                   params
-                 ) do
-            case api do
-              "lark.post_task_card" ->
-                SalixIM.LarkTaskCard.post(scope, connect, params)
+          case api do
+            "lark.post_task_card" ->
+              SalixIM.LarkTaskCard.post(scope, connect, params)
 
-              "lark.leave_thread" ->
-                SalixIM.LarkThreadTaskBinding.leave_thread(scope, connect, params)
+            "lark.leave_thread" ->
+              SalixIM.LarkThreadTaskBinding.leave_thread(scope, connect, params)
 
-              "lark.bind_thread_to_task" ->
-                SalixIM.LarkThreadTaskBinding.bind_thread_to_task(scope, connect, params)
+            "lark.bind_thread_to_task" ->
+              SalixIM.LarkThreadTaskBinding.bind_thread_to_task(scope, connect, params)
 
-              _other ->
-                SalixIM.Provider.Lark.call(scope.agent_id, connect, api, params, scope)
-            end
+            _other ->
+              SalixIM.Provider.Lark.call(scope.agent_id, connect, api, params, scope)
           end
         end)
 
@@ -560,26 +555,18 @@ defmodule SalixIM.Provider do
 
       "feishu" ->
         call_external(scope, connect_id, "feishu", api, params, fn connect ->
-          with :ok <-
-                 SalixIM.Provider.Feishu.MeetingActivationAuthorization.authorize(
-                   scope,
-                   connect,
-                   api,
-                   params
-                 ) do
-            case api do
-              "feishu.post_task_card" ->
-                SalixIM.FeishuTaskCard.post(scope, connect, params)
+          case api do
+            "feishu.post_task_card" ->
+              SalixIM.FeishuTaskCard.post(scope, connect, params)
 
-              "feishu.leave_thread" ->
-                SalixIM.FeishuThreadTaskBinding.leave_thread(scope, connect, params)
+            "feishu.leave_thread" ->
+              SalixIM.FeishuThreadTaskBinding.leave_thread(scope, connect, params)
 
-              "feishu.bind_thread_to_task" ->
-                SalixIM.FeishuThreadTaskBinding.bind_thread_to_task(scope, connect, params)
+            "feishu.bind_thread_to_task" ->
+              SalixIM.FeishuThreadTaskBinding.bind_thread_to_task(scope, connect, params)
 
-              _other ->
-                Feishu.call(scope.agent_id, connect, api, params, scope)
-            end
+            _other ->
+              Feishu.call(scope.agent_id, connect, api, params, scope)
           end
         end)
 
@@ -870,8 +857,9 @@ defmodule SalixIM.Provider do
   # worker list adds operations of other safety classes: Feishu and Lark
   # workers also hold the whole cloud-document and Minutes surface.
   defp worker_operation_granted?(provider, api, safety) do
-    worker_safety_granted?(provider, api, safety) or
-      api in List.wrap(OperationRegistry.worker_api_names(provider))
+    not OperationRegistry.router_only?(provider, api) and
+      (worker_safety_granted?(provider, api, safety) or
+         api in List.wrap(OperationRegistry.worker_api_names(provider)))
   end
 
   defp worker_safety_granted?(_provider, _api, "read"), do: true

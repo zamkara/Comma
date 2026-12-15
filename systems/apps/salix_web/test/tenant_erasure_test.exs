@@ -493,7 +493,14 @@ defmodule SalixWeb.TenantErasureTest do
             %{message_id: "1795080000.000100", text: "hi", sent_at_ms: 1_795_080_000_000}
           )
 
-        :ok = SalixStore.SlackGroupTriage.enable_tenant(tid, %{}, now: now)
+        Repo.query!(
+          """
+          INSERT INTO slack_group_triage_tenants (tenant_id, updated_by, inserted_at, updated_at)
+          VALUES ($1, 'erasure_test', $2, $2)
+          """,
+          [tid, now]
+        )
+
         {tid, gid}
       end
 
@@ -597,8 +604,12 @@ defmodule SalixWeb.TenantErasureTest do
         "group_id" => gid,
         "connect_id" => connect_id,
         "provider" => "telegram",
-        "bot_token" => "tok_secret"
+        "bot_token" => "tok_secret",
+        "oauth_state" => "erasure-oauth-state"
       })
+
+    {:ok, _} = S3.put(Keys.ctl_im_polled_connect(connect_id), "{}")
+    {:ok, _} = S3.put(Keys.ctl_im_slack_oauth_state("erasure-oauth-state"), "{}")
 
     for i <- 1..3 do
       {:ok, _} = S3.put(Keys.ctl_im_telegram_chat(connect_id, "chat_#{i}"), "{}")
@@ -615,6 +626,8 @@ defmodule SalixWeb.TenantErasureTest do
     drain_erasure!(tid, group_ids: [gid])
 
     assert {:error, :not_found} = S3.get(connect_key)
+    assert {:error, :not_found} = S3.get(Keys.ctl_im_polled_connect(connect_id))
+    assert {:error, :not_found} = S3.get(Keys.ctl_im_slack_oauth_state("erasure-oauth-state"))
     assert {:error, :not_found} = S3.get(Keys.ctl_im_telegram_chat(connect_id, "chat_3"))
     assert TenantPurgeQueue.phase1_completed?(tid)
 
@@ -626,5 +639,28 @@ defmodule SalixWeb.TenantErasureTest do
              TenantErasure.erase_step(tid, group_ids: [gid], second_pass: true)
 
     assert {:error, :not_found} = S3.get(late_key)
+  end
+
+  test "erases a tenant whose Slack connect has a malformed non-string oauth_state" do
+    {:ok, tenant} = Tenants.create(%{"name" => "Malformed Slack OAuth Test"})
+    tid = tenant["tenant_id"]
+    {:ok, group} = Groups.create(%{"name" => "Group"}, tid)
+    gid = group["group_id"]
+
+    connect_id = SalixStore.Ids.new_connect_id()
+    connect_key = Keys.ctl_im_connect(gid, connect_id)
+
+    {:ok, _} =
+      SalixStore.CasRecord.create(connect_key, %{
+        "tenant_id" => tid,
+        "group_id" => gid,
+        "connect_id" => connect_id,
+        "provider" => "slack",
+        "status" => "connected",
+        "oauth_state" => %{}
+      })
+
+    drain_erasure!(tid, group_ids: [gid])
+    assert {:error, :not_found} = S3.get(connect_key)
   end
 end
