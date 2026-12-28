@@ -33,6 +33,7 @@ pub let catalog_max_width : Double = 700.0
 pub fn catalog_column(parent : view::View, gap : Double, label : String, body : (view::View) -> Unit) -> Unit {
   let _ = parent.box(fn(page : view::View) -> Unit {
     let _ = page.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+    reaches_edge(page)
     let _ = comma_ui::scroll_area_node(page, fn(s : view::View) {
       let _ = s.padding(view::Live::Is((comma_tokens::space_xl, 0.0, comma_tokens::space_xl, 0.0))).lines_up(view::Live::Is(Some(view::Along::Middle)))
       let _ = s.box(fn(col : view::View) -> Unit {
@@ -532,7 +533,7 @@ fn installed_list(parent : view::View, m : comma_app_state::AppModel, all_instal
     })
     let query = signals::signal("")
     let field = ui::Field::new()
-    let _ = comma_ui::input_node(col, field, placeholder=msg("plugins_search_placeholder"), label=msg("plugins_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { comma_ui::cause(fn() { query.set(q) }) }, quiet=true)
+    let _ = comma_ui::input_node(col, field, placeholder_by=fn() { msg("plugins_search_placeholder") }, label_by=fn() { msg("plugins_search") }, size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { comma_ui::cause(fn() { query.set(q) }) }, quiet=true)
     col.switch_by(fn() { (m.plugins.get(), mac_plugin(m), query.get()) }, fn(body : view::View, key : (Array[comma_app_state::Plugin], Option[comma_app_state::Plugin], String)) -> Unit {
       let (ps, mac, q) = key
       let shown : Array[comma_app_state::Plugin] = []
@@ -573,7 +574,7 @@ fn catalog_head(col : view::View, m : comma_app_state::AppModel, tab : signals::
     slot.switch_by(fn() { tab.get() }, fn(sv : view::View, at : Int) -> Unit {
       let (holder, said) = if at == tab_mcps { ("plugins_mcp_search_placeholder", "plugins_mcp_search") } else if at == tab_skills { ("plugins_skills_search_placeholder", "plugins_skills_search") } else { ("plugins_search_placeholder", "plugins_search") }
       // (a press leaves it quiet; the keyboard's focus rings it: Plugins.tsx:1225 `suppressFocusRing`)
-      let _ = comma_ui::input_node(sv, field, placeholder=msg(holder), label=msg(said), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { m.act(comma_app_state::AppAction::PluginsQuery(q)) }, submitted=fn(q : String) { m.act(comma_app_state::AppAction::PluginsQuery(q)) }, quiet=true)
+      let _ = comma_ui::input_node(sv, field, placeholder_by=fn() { msg(holder) }, label_by=fn() { msg(said) }, size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { m.act(comma_app_state::AppAction::PluginsQuery(q)) }, submitted=fn(q : String) { m.act(comma_app_state::AppAction::PluginsQuery(q)) }, quiet=true)
     })
   })
 }
@@ -614,8 +615,11 @@ fn skills_catalog(parent : view::View, m : comma_app_state::AppModel, tab : sign
     comma_ui::cause(fn() { skill_open.set(Some(id)) })
   }
   let keys = fn() { skill_keys(m, family) }
-  let _ = parent.box(fn(page : view::View) -> Unit {
-    let _ = page.fill().clips(view::Live::Is(true)).ground(view::Live::By(fn() { comma_ui::colors().bg_primary })).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=msg("plugins_title")))))
+  let _ = parent.box(fn(under : view::View) -> Unit {
+  let _ = under.fill().ground(view::Live::By(fn() { comma_ui::colors().bg_primary }))
+  reaches_edge(under)
+  let _ = under.box(fn(page : view::View) -> Unit {
+    let _ = page.fill().clips(view::Live::Is(true)).says(view::Live::Is(Some(view::said(view::Role::ScrollArea, label=msg("plugins_title")))))
     let scroll = view::Scroll::list()
     // (ScrollArea `edgeEffect="mask"`: its edges fade as there is more past them)
     let _ = page.fades(view::Live::By(fn() {
@@ -641,6 +645,7 @@ fn skills_catalog(parent : view::View, m : comma_app_state::AppModel, tab : sign
       // (`pb-3xl`)
       let _ = f.height(view::Live::Is(Some(comma_tokens::space_3xl)))
     })
+  })
   })
 }
 

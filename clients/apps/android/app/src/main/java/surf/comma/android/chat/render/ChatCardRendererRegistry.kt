@@ -47,9 +47,19 @@ internal interface ChatCardRenderer {
 fun interface ChatCardHeights {
     fun bodyHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int?
 
+    /** The height of a card drawn since its message came, read once on every layout; null leaves [bodyHeightPx]. */
+    fun drawnHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int? = null
+
     /** These heights, and [other]'s for the cards these do not measure. */
-    fun then(other: ChatCardHeights): ChatCardHeights = ChatCardHeights { message, rowWidthPx, sideMarginPx ->
-        bodyHeightPx(message, rowWidthPx, sideMarginPx) ?: other.bodyHeightPx(message, rowWidthPx, sideMarginPx)
+    fun then(other: ChatCardHeights): ChatCardHeights {
+        val first = this
+        return object : ChatCardHeights {
+            override fun bodyHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int? =
+                first.bodyHeightPx(message, rowWidthPx, sideMarginPx) ?: other.bodyHeightPx(message, rowWidthPx, sideMarginPx)
+
+            override fun drawnHeightPx(message: ChatMessage, rowWidthPx: Int, sideMarginPx: Int): Int? =
+                first.drawnHeightPx(message, rowWidthPx, sideMarginPx) ?: other.drawnHeightPx(message, rowWidthPx, sideMarginPx)
+        }
     }
 }
 
@@ -68,6 +78,7 @@ internal object ChatCardRendererRegistry {
     private const val TASK_LIST_VIEW_TYPE = 117
     private const val THREAD_REPLIES_VIEW_TYPE = 118
     private const val THREAD_DIVIDER_VIEW_TYPE = 119
+    private const val MINI_APP_BUILDING_VIEW_TYPE = 120
     private val renderers: List<ChatCardRenderer> = listOf(
         surf.comma.android.settings.devices.DeviceSetupOfferCardRenderer(111),
         PhotoCardRenderer(TimelineBlockKinds.PHOTO_GRID, PHOTO_VIEW_TYPE),
@@ -80,6 +91,7 @@ internal object ChatCardRendererRegistry {
         QuestionCardRenderer(QUESTION_VIEW_TYPE),
         AgentRequestCardRenderer(AGENT_REQUEST_VIEW_TYPE),
         surf.comma.android.miniapps.MiniAppCardRenderer(MINI_APP_VIEW_TYPE),
+        surf.comma.android.miniapps.MiniAppBuildingCardRenderer(MINI_APP_BUILDING_VIEW_TYPE),
         surf.comma.android.chat.live.ChatSuggestionsRenderer(SUGGESTIONS_VIEW_TYPE),
         surf.comma.android.dynamicui.DynamicUiCardRenderer(DYNAMIC_UI_VIEW_TYPE),
         surf.comma.android.chat.live.ThreadRepliesRenderer(THREAD_REPLIES_VIEW_TYPE),

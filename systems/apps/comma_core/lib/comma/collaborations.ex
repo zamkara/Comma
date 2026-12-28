@@ -1288,6 +1288,26 @@ defmodule Comma.Collaborations do
     end
   end
 
+  @doc """
+  `:ok` while Task `task_id` of Workspace `scope` exists and is not `deleted`
+  (`cancelled`, `archived`, and `completed` remain readable); `{:error, :not_found}`
+  when the Task is deleted or missing.
+  """
+  def readable_task(scope, task_id) do
+    client = Comma.Salix.Client.impl()
+
+    with {:ok, resolved} <- client.resolve_workspace_scope(scope),
+         {:ok, task} <- client.get_group_conversation(resolved, task_id) do
+      if task["status"] == "deleted",
+        do: {:error, :not_found},
+        else: :ok
+    else
+      {:error, reason} when reason in [:not_found, :workspace_not_found] -> {:error, :not_found}
+      {:error, _reason} = error -> error
+      _other -> {:error, :unavailable}
+    end
+  end
+
   defp team_org(%{"kind" => "team", "org_id" => org_id}) when is_binary(org_id) and org_id != "",
     do: {:ok, org_id}
 
@@ -1352,7 +1372,10 @@ defmodule Comma.Collaborations do
     if SystemsRuntime.Proc.whereis(SalixWeb.PubSub) != nil do
       Phoenix.PubSub.broadcast(
         SalixWeb.PubSub,
-        Comma.Whiteboards.revocation_topic(row.group_id, row.conversation_id),
+        Comma.Whiteboards.revocation_topic(
+          row.group_id,
+          Comma.Whiteboards.canonical_task_board_id(row.conversation_id)
+        ),
         {:collaboration_revoked,
          %{user_id: row.user_id || "guest:" <> row.id, collaborator_id: row.id}}
       )

@@ -255,6 +255,10 @@ export const TOPICS = {
     locale: ["string", "def"],
     reads: ["string", "def"],
   },
+  /** Home Spaces & Home Widgets layout for a workspace, synced over SSE with offline cache. */
+  homeLayout: {
+    workspace: ["string", "def"],
+  },
   /** The reader's marks of one `kind` on this device (seen needs-review Tasks, deleted and unread Inbox rows). */
   marks: { kind: ["string", "req"] },
   /** The 画质 the account chose for its views of computers' screens on this device (`devices.chooseScreenQuality`). */
@@ -1524,6 +1528,14 @@ export interface ProductInboxItem extends TaskRef {
   origin?: string | undefined;
   /** Execution target when a Comma-initiated Task runs on a connected Monoid (`still.fail`) station. */
   runsOn?: ProductInboxRunsOn | undefined;
+  /** Set when this Task builds a Comma Mini App. */
+  miniApp?:
+    | {
+        appId: string;
+        name?: string | undefined;
+        latestVersion?: number | undefined;
+      }
+    | undefined;
   labels?: string[] | undefined;
   /** A coding Task's pull request, as last read from GitHub; absent where it has none. */
   pullRequest?:
@@ -3783,6 +3795,14 @@ export type FileSource =
       user: string;
       revision: string;
     }
+  /** The avatar of an AI cursor requester on a Whiteboard. */
+  | {
+      source: "whiteboard-avatar";
+      group: string;
+      board: string;
+      user: string;
+      revision: string;
+    }
   /** The avatar of a person on a link preview or of a GitHub repository owner, by the reference the server signed (`avatarRef`). */
   | { source: "link-preview-avatar"; ref: string }
   /** A Team Workspace's org icon, at the `icon_hash` its overview names (`revision`). */
@@ -4012,6 +4032,7 @@ export interface BrowserViewValue {
   storageError?: string | null;
   error: BrowserViewError | null;
   pending: boolean;
+  closed?: boolean;
   frame: { seq: number; data: string; width: number; height: number } | null;
 }
 
@@ -4247,6 +4268,7 @@ export interface WorkspacesValue {
   /** Effective account flags from the workspace list or the last successful desktop settings update. */
   proactivityEnabled?: true;
   pointToAskEnabled?: true;
+  homeSpacesEnabled?: true;
 }
 
 export interface TeamWorkspaceInvitation {
@@ -4683,6 +4705,82 @@ export interface RecommendationsValue {
   discovering: boolean;
   /** A refresh someone asked for is under way. */
   refreshing: boolean;
+}
+
+export interface HomeSpaceThemePoint {
+  x: number;
+  y: number;
+}
+
+export interface HomeSpaceTheme {
+  mode: "auto" | "light" | "dark";
+  points: HomeSpaceThemePoint[];
+  intensity: number;
+  grain: number;
+  preset?: string | undefined;
+}
+
+export interface HomeSpace {
+  id: string;
+  workspace_id: string;
+  name: string;
+  icon: string;
+  theme: HomeSpaceTheme;
+  sort_order: number;
+  is_default: boolean;
+  revision: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export type HomeWidgetKind = "builtin" | "loop_ui" | "schedule_ui" | "custom_ui";
+export type HomeWidgetSize = "regular" | "large";
+export type HomeWidgetPhase = "working" | "pinned" | "done" | "archived";
+
+export interface HomeWidgetRecord {
+  widget_id: string;
+  key: string;
+  value: unknown;
+  updated_at: number;
+  by: string;
+}
+
+export interface HomeWidget {
+  id: string;
+  workspace_id: string;
+  space_id: string;
+  kind: HomeWidgetKind;
+  size: HomeWidgetSize;
+  sort_order: number;
+  col: number;
+  title: string;
+  icon?: string | null | undefined;
+  phase: HomeWidgetPhase;
+  placement_owner: "user" | "agent";
+  ui_ref?: string | null | undefined;
+  ui_payload?: Record<string, unknown> | null | undefined;
+  view_rev: number;
+  loop_id?: string | null | undefined;
+  schedule_id?: string | null | undefined;
+  source_conversation_id?: string | null | undefined;
+  source_message_id?: string | null | undefined;
+  builtin_type?: string | null | undefined;
+  state_json: Record<string, unknown>;
+  records: HomeWidgetRecord[];
+  revision: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface HomeLayoutValue {
+  workspace: string | null;
+  loaded: boolean;
+  spaces: HomeSpace[];
+  widgets: HomeWidget[];
+  dismissedBuiltinTypes: string[];
+  activeSpaceId: string | null;
+  revision: number;
+  failure: "unavailable" | null;
 }
 
 export type ProactiveValue =
@@ -5293,6 +5391,8 @@ export interface TaskSummary {
   title: string;
   /** The version an archive names. */
   updated_at?: number | undefined;
+  /** Salix optimistic review version (`updated_at` ms while `ready_for_review`). */
+  review_version?: number | undefined;
   /** Whether it can be archived now; absent while the cached facts are not confirmed. */
   archive_availability?: { allowed: boolean; reason: string | null } | undefined;
   archived_at?: number | undefined;
@@ -5306,6 +5406,13 @@ export interface TaskSummary {
         kind: "stillfail";
         device_id?: string | undefined;
         workspace?: string | undefined;
+      }
+    | undefined;
+  mini_app?:
+    | {
+        app_id: string;
+        name?: string | undefined;
+        latest_version?: number | undefined;
       }
     | undefined;
   client_platform?: string | undefined;
@@ -5632,6 +5739,7 @@ export interface TopicValues {
   compute: ComputeValue;
   skills: SkillsValue;
   recommendations: RecommendationsValue;
+  homeLayout: HomeLayoutValue;
   linkPreview: LinkPreviewValue;
   sessionRecovery: "trying" | "exhausted" | null;
   appUpdate: AppUpdateValue;
@@ -6584,7 +6692,10 @@ export interface Calls {
    */
   "workspace.refresh": { params: { minIntervalMs?: number }; result: null };
   "workspace.updateDesktopFlags": {
-    params: { proactivity_enabled: boolean } | { point_to_ask_enabled: boolean };
+    params:
+      | { proactivity_enabled: boolean }
+      | { point_to_ask_enabled: boolean }
+      | { home_spaces_enabled: boolean };
     result: null;
   };
   /** Re-reads pending team workspace invitations. */
@@ -7340,6 +7451,109 @@ export interface Calls {
       reason?: "dismissed" | "handled" | undefined;
     };
     result: null;
+  };
+  "homeLayout.selectSpace": {
+    params: { workspace: string; spaceId: string };
+    result: null;
+  };
+  "homeLayout.createSpace": {
+    params: {
+      workspace: string;
+      id?: string | undefined;
+      name: string;
+      icon?: string | undefined;
+      theme?: HomeSpaceTheme | undefined;
+    };
+    result: HomeSpace;
+  };
+  "homeLayout.updateSpace": {
+    params: {
+      workspace: string;
+      spaceId: string;
+      patch: {
+        name?: string | undefined;
+        icon?: string | undefined;
+        theme?: HomeSpaceTheme | undefined;
+        sortOrder?: number | undefined;
+      };
+    };
+    result: HomeSpace;
+  };
+  "homeLayout.deleteSpace": {
+    params: { workspace: string; spaceId: string };
+    result: null;
+  };
+  "homeLayout.reorderSpaces": {
+    params: { workspace: string; spaceIds: string[] };
+    result: HomeSpace[];
+  };
+  "homeLayout.pinWidget": {
+    params: {
+      workspace: string;
+      id?: string | undefined;
+      spaceId?: string | undefined;
+      kind: HomeWidgetKind;
+      size?: HomeWidgetSize | undefined;
+      sortOrder?: number | undefined;
+      col?: number | undefined;
+      title?: string | undefined;
+      icon?: string | undefined;
+      phase?: "working" | "pinned" | "done" | undefined;
+      uiRef?: string | undefined;
+      uiPayload?: Record<string, unknown> | undefined;
+      loopId?: string | undefined;
+      scheduleId?: string | undefined;
+      sourceConversationId?: string | undefined;
+      sourceMessageId?: string | undefined;
+      builtinType?: string | undefined;
+      stateJson?: Record<string, unknown> | undefined;
+    };
+    result: HomeWidget;
+  };
+  "homeLayout.updateWidget": {
+    params: {
+      workspace: string;
+      widgetId: string;
+      patch: {
+        title?: string | undefined;
+        icon?: string | null | undefined;
+        phase?: "working" | "pinned" | "done" | undefined;
+        size?: HomeWidgetSize | undefined;
+        spaceId?: string | undefined;
+        sortOrder?: number | undefined;
+        col?: number | undefined;
+        uiRef?: string | undefined;
+        stateJson?: Record<string, unknown> | undefined;
+        baseViewRev?: number | undefined;
+      };
+    };
+    result: HomeWidget;
+  };
+  "homeLayout.removeWidget": {
+    params: { workspace: string; widgetId: string };
+    result: null;
+  };
+  "homeLayout.reorderWidgets": {
+    params: {
+      workspace: string;
+      items: Array<{
+        id: string;
+        spaceId: string;
+        sortOrder: number;
+        col?: number | undefined;
+        size?: HomeWidgetSize | undefined;
+      }>;
+    };
+    result: HomeWidget[];
+  };
+  "homeLayout.saveWidgetState": {
+    params: {
+      workspace: string;
+      widgetId: string;
+      records?: Record<string, unknown> | undefined;
+      stateJson?: Record<string, unknown> | undefined;
+    };
+    result: HomeWidget;
   };
   "proactive.set": { params: { prefer?: string; enabled: boolean }; result: null };
   /**
@@ -9376,13 +9590,36 @@ export interface Calls {
   };
   /** Reads a Task's whiteboard document and its ETag revision. */
   "whiteboard.get": {
-    params: { groupId: string; boardId: string };
+    params: {
+      groupId: string;
+      boardId: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
+    };
     result: WhiteboardCoreGetResult;
   };
   /** Saves a Task's whiteboard document with ETag CAS (`If-Match`). */
   "whiteboard.put": {
-    params: { groupId: string; boardId: string; board: unknown; ifMatch: string };
+    params: {
+      groupId: string;
+      boardId: string;
+      board: unknown;
+      ifMatch: string;
+      connId?: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
+    };
     result: WhiteboardCorePutResult;
+  };
+  /** Mints a short-lived WebSocket realtime ticket for collaborative whiteboard sessions. */
+  "whiteboard.realtimeTicket": {
+    params: {
+      groupId: string;
+      boardId: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
+    };
+    result: WhiteboardRealtimeTicketResult;
   };
   /** Pins a message attachment into the group's workspace files for a whiteboard node. */
   "whiteboard.pinAttachment": {
@@ -9391,6 +9628,8 @@ export interface Calls {
       conversationId: string;
       messageId: string;
       attachmentIndex: number;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
     };
     result: WhiteboardPinnedFile;
   };
@@ -9401,6 +9640,8 @@ export interface Calls {
       fileName: string;
       bytes: Uint8Array;
       mimeType?: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
     };
     result: WhiteboardPinnedFile;
   };
@@ -9411,6 +9652,8 @@ export interface Calls {
       fileName: string;
       bytes: Uint8Array;
       mimeType?: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
     };
     result: WhiteboardPinnedFile;
   };
@@ -9424,6 +9667,8 @@ export interface Calls {
     params: {
       workspaceId: string;
       boardId: string;
+      groupId?: string;
+      scope?: WhiteboardAccessScope;
       task_conversation_id: string;
       source_file_path: string;
       source_title?: string;
@@ -9446,6 +9691,8 @@ export interface Calls {
     params: {
       workspaceId: string;
       boardId: string;
+      groupId?: string;
+      scope?: WhiteboardAccessScope;
       taskConversationId: string;
       fileName: string;
       bytes: Uint8Array;
@@ -9462,7 +9709,12 @@ export interface Calls {
   };
   /** Reads a group file's bytes for a whiteboard node; null when absent or unreadable. */
   "whiteboard.readFile": {
-    params: { groupId: string; filePath: string };
+    params: {
+      groupId: string;
+      filePath: string;
+      scope?: WhiteboardAccessScope;
+      taskId?: string;
+    };
     result: FileBytes | null;
   };
   /** Runs a direct Task-scoped image operation (`remove_bg` / `upscale`) on a whiteboard node. */
@@ -9661,7 +9913,14 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
   workspaces: { fields: { workspaces: byId } },
   meetingRecorder: { fields: { pendingSyncs: { key: ["occurrenceId"] } } },
   personalMeetings: { fields: { meetings: { key: ["meetingId"] } } },
-  upcomingMeetings: { fields: { meetings: { key: ["occurrenceKey"] } } },
+  upcomingMeetings: {
+    fields: {
+      meetings: {
+        key: ["occurrenceKey"],
+        item: { fields: { attendees: byIndex } },
+      },
+    },
+  },
   teamWorkspaceInvitations: {
     fields: { invitations: { key: ["bindingId", "bindingVersion"] } },
   },
@@ -9808,6 +10067,19 @@ export const TOPIC_SPECS: Record<string, KeyedSpec> = {
   },
   recommendations: {
     fields: { envelope: { fields: { settings: { fields: { sources: byIndex } } } } },
+  },
+  homeLayout: {
+    fields: {
+      spaces: {
+        key: ["id"],
+        item: { fields: { theme: { fields: { points: byIndex } } } },
+      },
+      widgets: {
+        key: ["id"],
+        item: { fields: { records: { key: ["key"] } } },
+      },
+      dismissedBuiltinTypes: byIndex,
+    },
   },
   slackDirectory: { fields: { channels: byId, people: byId } },
   routerKeys: { fields: { keys: { key: ["key_id"] } } },
@@ -10352,6 +10624,11 @@ export interface PersonalMeetingsValue {
 
 export type UpcomingMeetingPlatform = "google_meet" | "zoom" | "teams" | "lark";
 
+export interface UpcomingMeetingAttendee {
+  name?: string | undefined;
+  email?: string | undefined;
+}
+
 export interface UpcomingMeetingItem {
   id: string;
   occurrenceKey: string;
@@ -10359,6 +10636,7 @@ export interface UpcomingMeetingItem {
   startAt: string;
   endAt: string;
   attendeeCount: number;
+  attendees?: UpcomingMeetingAttendee[] | undefined;
   meetingUrl: string | null;
   meetingPlatform: UpcomingMeetingPlatform | null;
   meetCode: string | null;
@@ -10406,6 +10684,30 @@ export type ImGuestClaimRedeemResult =
   | { status: "busy" }
   | { status: "unavailable" };
 
+export type WhiteboardAccessScope = "workspace" | "collaborator";
+
+export interface WhiteboardRealtimeActor {
+  user_id: string;
+  display_name: string;
+  avatar_url?: string | null;
+  color_index?: number;
+  role: string;
+  is_guest: boolean;
+  can_write: boolean;
+}
+
+export interface WhiteboardRealtimeTicket {
+  ticket: string;
+  ws_url: string;
+  conn_id: string;
+  server_now_ms: number;
+  actor: WhiteboardRealtimeActor;
+}
+
+export type WhiteboardRealtimeTicketResult =
+  | { kind: "ok"; ticket: WhiteboardRealtimeTicket }
+  | { kind: "error"; status?: number; message: string; nonRetryable?: boolean };
+
 export type WhiteboardCoreGetResult =
   | { kind: "ok"; board: unknown; revision: string }
   | { kind: "not_found" }
@@ -10422,17 +10724,33 @@ export interface WhiteboardPinnedFile {
   size: number;
 }
 
-export type WhiteboardImageOpAction = "remove_bg" | "upscale";
+export type WhiteboardImageOpAction =
+  | "remove_bg"
+  | "upscale"
+  | "quick_edit"
+  | "split_layers";
 
 export interface WhiteboardImageOpParams {
   workspaceId: string;
   boardId: string;
+  groupId?: string;
+  scope?: WhiteboardAccessScope;
   client_request_id: string;
   task_conversation_id: string;
   action: WhiteboardImageOpAction;
   source_node_id: string;
   source_file_path: string;
   source_title: string;
+  node_id?: string;
+  prompt?: string;
+}
+
+export interface WhiteboardImageOpLayer {
+  label?: string;
+  file_path: string;
+  mime_type: string;
+  name?: string;
+  size?: number;
 }
 
 export interface WhiteboardImageOpResult {
@@ -10443,4 +10761,5 @@ export interface WhiteboardImageOpResult {
   action?: WhiteboardImageOpAction;
   source_node_id?: string;
   task_conversation_id?: string;
+  layers?: WhiteboardImageOpLayer[];
 }

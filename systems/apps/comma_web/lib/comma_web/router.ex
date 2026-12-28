@@ -281,6 +281,10 @@ defmodule CommaWeb.Router do
     CommaWeb.CollaborationGuestEndpoints.whiteboard_upload(conn, name)
   end
 
+  get "/v1/comma/public/collaborations/task/whiteboard/avatars/:user_id/:avatar_id" do
+    CommaWeb.CollaborationGuestEndpoints.whiteboard_avatar(conn, user_id, avatar_id)
+  end
+
   defp send_lifecycle_readiness(conn, surface) do
     lifecycle = Module.concat([Comma, PodLifecycle])
 
@@ -840,7 +844,8 @@ defmodule CommaWeb.Router do
           send_json(conn, 200, %{
             ok: true,
             proactivity_enabled: Comma.Proactivity.Availability.enabled_for?(user),
-            point_to_ask_enabled: Comma.PointToAsk.Availability.enabled_for?(user)
+            point_to_ask_enabled: Comma.PointToAsk.Availability.enabled_for?(user),
+            home_spaces_enabled: Comma.HomeSpaces.Availability.enabled_for?(user)
           })
 
         {:error, :forbidden} ->
@@ -3362,6 +3367,18 @@ defmodule CommaWeb.Router do
     CommaWeb.Whiteboards.collab_upload(conn, group_id, task_id, name)
   end
 
+  post "/v1/comma/collaborations/:group_id/:task_id/whiteboard/pin-attachment" do
+    CommaWeb.Whiteboards.collab_pin_attachment(conn, group_id, task_id)
+  end
+
+  post "/v1/comma/collaborations/:group_id/:task_id/whiteboard/uploads" do
+    CommaWeb.Whiteboards.collab_upload_media(conn, group_id, task_id)
+  end
+
+  post "/v1/comma/collaborations/:group_id/:task_id/whiteboard/media-normalize" do
+    CommaWeb.Whiteboards.collab_normalize_media(conn, group_id, task_id)
+  end
+
   get "/v1/comma/workspaces/:workspace_id/cft-swarm-targets", workspace_policy: :operation do
     CommaWeb.SwarmTaskRequestEndpoints.targets(conn, workspace_id)
   end
@@ -3549,11 +3566,6 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/workspaces/:workspace_id/tasks", workspace_policy: :operation do
     CommaWeb.WindowTasks.start(conn, workspace_id)
-  end
-
-  post "/v1/comma/workspaces/:workspace_id/whiteboards/:board_id/edit-tasks",
-    workspace_policy: :operation do
-    CommaWeb.Whiteboards.start_edit_task(conn, workspace_id, board_id)
   end
 
   post "/v1/comma/workspaces/:workspace_id/whiteboards/:board_id/image-ops",
@@ -3867,7 +3879,8 @@ defmodule CommaWeb.Router do
             # The Proactivity flag (`Comma.Proactivity.Availability`): whether
             # this User's clients offer Proactivity at all.
             "proactivity_enabled" => Comma.Proactivity.Availability.enabled_for?(user),
-            "point_to_ask_enabled" => Comma.PointToAsk.Availability.enabled_for?(user)
+            "point_to_ask_enabled" => Comma.PointToAsk.Availability.enabled_for?(user),
+            "home_spaces_enabled" => Comma.HomeSpaces.Availability.enabled_for?(user)
           })
 
         {:error, reason} ->
@@ -6085,6 +6098,155 @@ defmodule CommaWeb.Router do
     end)
   end
 
+  get "/v1/comma/workspaces/:workspace_id/home/layout",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.get_layout(conn, workspace)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  get "/v1/comma/workspaces/:workspace_id/home/events",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.events(conn, user, session, workspace)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/home/spaces/reorder",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.reorder_spaces(conn, workspace, conn.body_params)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/home/spaces",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.create_space(conn, workspace, conn.body_params)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  patch "/v1/comma/workspaces/:workspace_id/home/spaces/:space_id",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.update_space(conn, workspace, space_id, conn.body_params)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  delete "/v1/comma/workspaces/:workspace_id/home/spaces/:space_id",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.delete_space(conn, workspace, space_id)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/home/widgets/reorder",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.reorder_widgets(conn, workspace, conn.body_params)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  post "/v1/comma/workspaces/:workspace_id/home/widgets",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.create_widget(conn, workspace, conn.body_params)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  patch "/v1/comma/workspaces/:workspace_id/home/widgets/:widget_id",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.update_widget(conn, workspace, widget_id, conn.body_params)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  put "/v1/comma/workspaces/:workspace_id/home/widgets/:widget_id/records",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.upsert_widget_records(
+          conn,
+          user,
+          workspace,
+          widget_id,
+          conn.body_params
+        )
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
+  delete "/v1/comma/workspaces/:workspace_id/home/widgets/:widget_id",
+    private: %{workspace_capability: :workspace} do
+    with_user(conn, fn user, session ->
+      with :ok <- Comma.HomeSpaces.Availability.check(user),
+           :ok <- full_workspace_session(session),
+           {:ok, workspace} <- authorize_workspace_route(conn, user, session, workspace_id) do
+        CommaWeb.HomeLayoutEndpoints.delete_widget(conn, workspace, widget_id)
+      else
+        {:error, reason} -> comma_error(conn, reason)
+      end
+    end)
+  end
+
   post "/v1/comma/workspaces/:workspace_id/plugins/:plugin_id/install" do
     with_user(conn, fn user, session ->
       install =
@@ -6170,6 +6332,10 @@ defmodule CommaWeb.Router do
 
   post "/v1/comma/groups/:group_id/whiteboards/:board_id/realtime-ticket" do
     CommaWeb.Whiteboards.realtime_ticket(conn, group_id, board_id)
+  end
+
+  get "/v1/comma/whiteboards/:group_id/:board_id/avatars/:user_id/:avatar_id" do
+    CommaWeb.Whiteboards.avatar(conn, group_id, board_id, user_id, avatar_id)
   end
 
   post "/v1/comma/groups/:group_id/files" do
@@ -8959,6 +9125,9 @@ defmodule CommaWeb.Router do
   defp comma_error(conn, :unauthorized), do: send_error(conn, 401, :unauthorized)
 
   defp comma_error(conn, :forbidden), do: send_error(conn, 403, :forbidden)
+
+  defp comma_error(conn, :home_spaces_unavailable),
+    do: send_error(conn, 403, :home_spaces_unavailable)
 
   defp comma_error(conn, reason)
        when reason in [

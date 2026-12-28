@@ -1,5 +1,6 @@
 /* eslint-disable unicorn/require-post-message-target-origin -- MessagePort and the opaque-origin frame have no target origin. */
 import { cardIconDefaults } from "./cardIconDefaults.ts";
+import { viewLogos } from "./viewLogos.ts";
 import { dynamicUiCsp, dynamicUiDocument } from "./runtime.ts";
 
 /** The runtime messages a phone app may act on; the frame's other messages stay in the page. */
@@ -10,6 +11,8 @@ const NATIVE_TYPES = new Set([
   "card-state",
   "error",
   "ready",
+  "height",
+  "settled",
   "map-snapshot",
 ]);
 /** The runtime's policy, plus the `data:` images of the map bases the app draws. */
@@ -29,6 +32,12 @@ export function nativeWire(message: unknown): string | undefined {
   return new TextEncoder().encode(wire).length <= DYNAMIC_UI_WIRE_MAX_BYTES
     ? wire
     : undefined;
+}
+
+/** A frame whose scheme is not its page's gets an opaque backdrop, so the page takes the widget's. */
+function applyScheme(theme: unknown) {
+  const scheme = (theme as { scheme?: unknown } | undefined)?.scheme;
+  document.documentElement.style.colorScheme = scheme === "dark" ? "dark" : "light";
 }
 
 /**
@@ -79,6 +88,7 @@ export function installDynamicUiHost(native: (wire: string) => void) {
       await ready;
       if (stopped) return;
       window.removeEventListener("message", listener);
+      applyScheme(init.theme);
       const channel = new MessageChannel();
       port = channel.port1;
       port.addEventListener("message", (event: MessageEvent) => {
@@ -114,11 +124,19 @@ export function installDynamicUiHost(native: (wire: string) => void) {
       // draw the glyphs this page carries, under any the app does pass.
       const passed = init.icons && typeof init.icons === "object" ? init.icons : {};
       frame.contentWindow?.postMessage(
-        { ...init, icons: { ...cardIconDefaults, ...passed }, type: "comma-ui:init" },
+        {
+          ...init,
+          icons: { ...cardIconDefaults, ...passed },
+          logos: viewLogos,
+          type: "comma-ui:init",
+        },
         "*",
         [channel.port2]
       );
-      for (const message of pending.values()) port.postMessage(message);
+      for (const message of pending.values()) {
+        if (message.type === "theme") applyScheme(message.theme);
+        port.postMessage(message);
+      }
       pending.clear();
     },
     /**
@@ -128,6 +146,7 @@ export function installDynamicUiHost(native: (wire: string) => void) {
     post(message: Record<string, unknown>) {
       if (stopped) return;
       if (port) {
+        if (message.type === "theme") applyScheme(message.theme);
         port.postMessage(message);
         return;
       }

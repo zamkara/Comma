@@ -22,7 +22,6 @@ import {
   RightSidebar,
   RightSidebarBrowserControlToolbar,
   RightSidebarBrowserToolbar,
-  RightSidebarToolbarButton,
   type RightSidebarTab,
 } from "@comma/ui/components/right-sidebar";
 import { FileTypeIcon } from "@comma/ui/components/file-type-icon";
@@ -110,6 +109,7 @@ import {
 } from "../chat/session-history/SessionHistory";
 import { useRouterDisplayName } from "../router-identity/RouterIdentityProvider";
 import { useCommaClientSettings } from "../commaClientSettings";
+import { useHomeSpacesEnabled } from "../homeSpacesFlag";
 import { needsDesktopApp, requestDesktopApp } from "../DesktopAppPrompt";
 import { StillfailPreviewPanel } from "./StillfailPreviewPanel";
 import { DockedAgentBrowser } from "../chat/conversation/browser/DockedAgentBrowser";
@@ -122,11 +122,8 @@ import {
   parseSystemFileLink,
 } from "../links/useLinkPreview";
 import { AscPanel, type AscTaskTarget } from "../app-store-connect/AscPanel";
+import { WhiteboardFlyPortal } from "../whiteboard/WhiteboardFlyPortal";
 import { WhiteboardPanel } from "../whiteboard/WhiteboardPanel";
-import {
-  defaultConversationBoardId,
-  whiteboardTaskConversationId,
-} from "../whiteboard/engine/schema";
 import { AscHandOffContext } from "../app-store-connect/AscKit";
 import {
   AscNewTabSection,
@@ -281,7 +278,6 @@ export function ChatSidebarSurface({
     openStillfailPreview,
     openMailPreview,
     openAscPage,
-    openWhiteboard,
     recordNativeBrowserState,
     selectBrowserPage,
     selectChat,
@@ -930,38 +926,11 @@ export function ChatSidebarSurface({
   ]);
   return (
     <AscHandOffContext.Provider value={ascHandOff}>
+      <WhiteboardFlyPortal />
       <RightSidebar
         activeTab={activeTab}
         ariaLabel="Chat sidebar"
         data-testid="chat-sidebar"
-        headerActions={
-          settings.whiteboardEnabled &&
-          displayedHost &&
-          whiteboardTaskConversationId(inspectionConversation.state.conversation) ? (
-            <RightSidebarToolbarButton
-              aria-label={messages.whiteboard_open()}
-              data-testid="chat-sidebar-open-whiteboard"
-              onClick={() => {
-                const existing = whiteboardPages[0];
-                openWhiteboard(displayedHost, {
-                  boardId:
-                    existing?.boardId ??
-                    defaultConversationBoardId(displayedHost.conversationId),
-                  title:
-                    existing?.title ??
-                    (inspectionConversation.state.conversation?.title?.trim() ||
-                      messages.whiteboard_default_title()),
-                  groupId: displayedHost.groupId,
-                  conversationId: displayedHost.conversationId,
-                  workspaceId: displayedHost.workspaceId,
-                });
-              }}
-              title={messages.whiteboard_open()}
-            >
-              <SquareGridCircleIcon className="size-4" />
-            </RightSidebarToolbarButton>
-          ) : undefined
-        }
         onAddTab={
           displayedHost
             ? () => {
@@ -1161,7 +1130,7 @@ export function ChatSidebarSurface({
                     conversationId={page.conversationId}
                     boardId={page.boardId}
                     initialTitle={page.title}
-                    isActive={shown}
+                    isActive={open && shown}
                     onTitleChange={(nextTitle) =>
                       updateWhiteboardTitle(displayedHost, page.id, nextTitle)
                     }
@@ -1395,6 +1364,7 @@ export function ChatSidebarSurface({
 
 /** Window bar control for the Chat Sidebar; the bar owns its placement. */
 export function ChatSidebarToggle() {
+  const homeSpaces = useHomeSpacesEnabled();
   const isOpen = useChatSidebarOpen();
   const { toggleActive } = useChatSidebarActions();
   const rightSidebarShortcut = useOptionalAppShortcutBinding("toggle-right-sidebar");
@@ -1403,7 +1373,8 @@ export function ChatSidebarToggle() {
     <ShellIconButton
       className="comma-chat-sidebar-toggle"
       expanded={isOpen}
-      icon={isOpen ? "sidebar-right-filled" : "layout-right"}
+      {...(homeSpaces ? { expandedIcon: "sidebar-right-filled" as const } : {})}
+      icon={isOpen && !homeSpaces ? "sidebar-right-filled" : "layout-right"}
       label="New tab"
       onClick={toggleActive}
       {...(rightSidebarShortcut

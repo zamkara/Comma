@@ -282,7 +282,7 @@ fn gallery(parent : view::View, layer : comma_ui::Layer, m : comma_app_state::Ap
               field.set(q)
             }
           }, at_start=false)
-          let _ = comma_ui::input_node(sb, field, placeholder=msg("mini_apps_search_placeholder"), label=msg("mini_apps_search"), size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { m.act(comma_app_state::AppAction::AppsQuery(q)) }, submitted=fn(q : String) { m.act(comma_app_state::AppAction::AppsQuery(q)) })
+          let _ = comma_ui::input_node(sb, field, placeholder_by=fn() { msg("mini_apps_search_placeholder") }, label_by=fn() { msg("mini_apps_search") }, size=comma_ui::ControlSize::ControlSm, leading=ic("SearchIcon"), edited=fn(q : String) { m.act(comma_app_state::AppAction::AppsQuery(q)) }, submitted=fn(q : String) { m.act(comma_app_state::AppAction::AppsQuery(q)) })
         })
         // (New app: Router Chat with "Build a Comma app that " in its composer, as AppsRoute's `onNewApp`)
         let _ = comma_ui::button_node(top, fn() { msg("mini_apps_new") }, fn() { new_app(m) }, hierarchy=comma_ui::Hierarchy::Primary, size=comma_ui::Size::Medium, leading=ic("PlusIcon"))
@@ -719,7 +719,7 @@ pub fn set_apps_host(h : Option[AppsHost]) -> Unit {
 // (AppsRoute's `useNewApp`: Home with "Build a Comma app that " in its composer, focused with the caret at its end and
 // the composer's acceptance wave played once)
 fn new_app(m : comma_app_state::AppModel) -> Unit {
-  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::NewAppDraft(msg("mini_apps_new_prompt"))))
+  m.act(comma_app_state::AppAction::Surface(comma_app_state::SurfaceAct::NewAppDraft("/mini-app-builder ")))
 }
 
 fn reload_app(m : comma_app_state::AppModel, id : String) -> Unit {

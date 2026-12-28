@@ -22,6 +22,7 @@ import {
 import type { InlineMediaType } from "../../../../runtime-files/inlineMedia";
 import { useFileStream } from "../../../../runtime-files/useFileStream";
 import { MediaMenuContext } from "../../../file-preview/useMediaContextMenu";
+import { ThreadWhiteboardOpenContext } from "../threadContexts";
 import { WHITEBOARD_MEDIA_DRAG_MIME } from "../../../whiteboard/mediaDrop";
 import { useDriveObjectUrl } from "../../../drive/useDriveObjectUrl";
 import type { ChatRegistryAttempt } from "../../ChatProvider";
@@ -40,6 +41,7 @@ import type { ChatRegistryAttempt } from "../../ChatProvider";
 export function MessageInlineVideo({
   active,
   beginAttempt,
+  fromAgent = true,
   mediaType,
   onUnavailable,
   position,
@@ -51,6 +53,8 @@ export function MessageInlineVideo({
   beginAttempt?:
     | (() => Pick<ChatRegistryAttempt, "signal" | "isCurrent" | "release">)
     | undefined;
+  /** The message is an agent's: its video may open in its Task's whiteboard. */
+  fromAgent?: boolean | undefined;
   mediaType: Extract<InlineMediaType, `video/${string}`>;
   onUnavailable: (position: number) => void;
   /** The attachment's position in its message; identifies it to the owner. */
@@ -62,6 +66,7 @@ export function MessageInlineVideo({
   const locale = useCommaLocale();
   const call = useCall();
   const openMediaMenu = useContext(MediaMenuContext);
+  const openInWhiteboard = useContext(ThreadWhiteboardOpenContext);
   const key = conversationFileSourceKey(source);
   const fileSource = useMemo(() => conversationFileSource(source), [source]);
   const stream = useFileStream(active ? fileSource : undefined, mediaType);
@@ -198,6 +203,7 @@ export function MessageInlineVideo({
                   if (!(event.currentTarget instanceof HTMLVideoElement)) return;
                   openMediaMenu(event, {
                     fileName: source.fileName,
+                    kind: "video",
                     video: event.currentTarget,
                     // The opaque-origin desktop CSP forbids fetching blob:null URLs.
                     // Bytes come from the conversation file owner instead.
@@ -206,8 +212,39 @@ export function MessageInlineVideo({
                     link,
                     parts,
                     attachment: source,
+                    ...(fromAgent ? { fromAgent: true } : {}),
+                    ...(source.blobUuid ? { blobUuid: source.blobUuid } : {}),
                   });
                 },
+              }
+            : {})}
+          {...(fromAgent &&
+          openInWhiteboard &&
+          (!openInWhiteboard.canOpenMedia ||
+            openInWhiteboard.canOpenMedia({
+              kind: "video",
+              groupId: source.groupId,
+              conversationId: source.conversationId,
+              messageId: source.messageId,
+              attachmentIndex: source.attachmentIndex,
+              fileName: source.fileName,
+              mimeType: mediaType,
+              ...(source.blobUuid ? { blobUuid: source.blobUuid } : {}),
+            }))
+            ? {
+                onOpenWhiteboard: () =>
+                  openInWhiteboard({
+                    kind: "video",
+                    groupId: source.groupId,
+                    conversationId: source.conversationId,
+                    messageId: source.messageId,
+                    attachmentIndex: source.attachmentIndex,
+                    fileName: source.fileName,
+                    mimeType: mediaType,
+                    ...(source.size !== undefined ? { size: source.size } : {}),
+                    ...(source.blobUuid ? { blobUuid: source.blobUuid } : {}),
+                    ...(resolveBytes ? { resolve: resolveBytes } : {}),
+                  }),
               }
             : {})}
           {...(download ? { download } : {})}

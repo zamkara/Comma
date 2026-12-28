@@ -212,48 +212,6 @@ defmodule CommaWeb.WhiteboardsTest do
       do: {:ok, %{"group_id" => group_id, "router_agent_id" => "agt_router_#{group_id}"}}
   end
 
-  defmodule FakeTaskStarter do
-    use Agent
-
-    def start_link(_opts \\ []) do
-      Agent.start_link(fn -> %{calls: [], by_request_id: %{}, seq: 0} end, name: __MODULE__)
-    end
-
-    def calls, do: Agent.get(__MODULE__, &Enum.reverse(&1.calls))
-
-    def start_from_window(group_id, router, user_id, request_id, asked) do
-      Agent.get_and_update(__MODULE__, fn state ->
-        call = %{
-          group_id: group_id,
-          router: router,
-          user_id: user_id,
-          request_id: request_id,
-          asked: asked
-        }
-
-        case Map.fetch(state.by_request_id, {group_id, user_id, request_id}) do
-          {:ok, existing_task_id} ->
-            {{:ok, %{"conversation_id" => existing_task_id}},
-             %{state | calls: [call | state.calls]}}
-
-          :error ->
-            seq = state.seq + 1
-            task_id = "cnv1_wb_task_#{seq}"
-
-            next_state = %{
-              state
-              | seq: seq,
-                calls: [call | state.calls],
-                by_request_id:
-                  Map.put(state.by_request_id, {group_id, user_id, request_id}, task_id)
-            }
-
-            {{:ok, %{"conversation_id" => task_id}}, next_state}
-        end
-      end)
-    end
-  end
-
   defmodule FakeHostedModelPolicy do
     @behaviour SalixAgent.HostedModelPolicy
     use Agent
@@ -345,14 +303,12 @@ defmodule CommaWeb.WhiteboardsTest do
     owner = CommaWeb.TestRepoSandbox.start_owner!(:transaction)
 
     start_supervised!(FakeSalixVfs)
-    start_supervised!(FakeTaskStarter)
     start_supervised!(FakeHostedModelPolicy)
     start_supervised!(FakeMediaResolver)
     start_supervised!(FakeGroupContext)
     start_supervised!(FakeImageOpRunner)
 
     prev_salix = SystemsRuntime.get_env(:comma_core, :salix_client)
-    prev_starter = SystemsRuntime.get_env(:comma_web, :whiteboard_task_starter)
     prev_dir = SystemsRuntime.get_env(:comma_web, :whiteboard_group_directory)
     prev_runner = SystemsRuntime.get_env(:comma_web, :whiteboard_image_op_runner)
     prev_ffmpeg = SystemsRuntime.get_env(:comma_web, :whiteboard_ffmpeg_path)
@@ -362,7 +318,6 @@ defmodule CommaWeb.WhiteboardsTest do
     prev_group_ctx = SystemsRuntime.get_env(:salix_agent, :group_context_mod)
 
     SystemsRuntime.put_env(:comma_core, :salix_client, FakeSalixVfs)
-    SystemsRuntime.put_env(:comma_web, :whiteboard_task_starter, FakeTaskStarter)
     SystemsRuntime.put_env(:comma_web, :whiteboard_group_directory, FakeGroupDirectory)
     SystemsRuntime.put_env(:comma_web, :whiteboard_image_op_runner, FakeImageOpRunner)
     SystemsRuntime.delete_env(:comma_web, :whiteboard_ffmpeg_path)
@@ -373,7 +328,6 @@ defmodule CommaWeb.WhiteboardsTest do
 
     on_exit(fn ->
       restore_env(:comma_core, :salix_client, prev_salix)
-      restore_env(:comma_web, :whiteboard_task_starter, prev_starter)
       restore_env(:comma_web, :whiteboard_group_directory, prev_dir)
       restore_env(:comma_web, :whiteboard_image_op_runner, prev_runner)
       restore_env(:comma_web, :whiteboard_ffmpeg_path, prev_ffmpeg)
@@ -603,93 +557,7 @@ defmodule CommaWeb.WhiteboardsTest do
     assert FakeSalixVfs.list_calls() == 0
   end
 
-  test "edit-tasks enforces viewer 403, validates all 4 actions, requires prompt for quick_edit, and is idempotent on client_request_id",
-       ctx do
-    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_edit_01/edit-tasks"
-    upload_path = valid_upload_path("cloak.png")
-
-    base = %{
-      "client_request_id" => "wb-edit-req-1",
-      "action" => "remove_bg",
-      "source_node_id" => "n_01",
-      "source_file_path" => upload_path,
-      "source_title" => "斗篷外套-奶白色柔和版"
-    }
-
-    # Unauthenticated -> 401
-    assert %{status: 401} =
-             CommaWeb.TestSupport.RouterClient.request!(:post, url, json: base, retry: false)
-
-    # Viewer -> 403
-    assert %{status: 403} = request(:post, url, ctx.viewer, json: base)
-
-    # Outsider -> 404
-    assert %{status: 404} = request(:post, url, ctx.outsider, json: base)
-
-    # Invalid action -> 400
-    assert %{status: 400} =
-             request(:post, url, ctx.owner, json: Map.put(base, "action", "unknown_op"))
-
-    # Invalid source_file_path -> 400
-    assert %{status: 400} =
-             request(:post, url, ctx.owner,
-               json: Map.put(base, "source_file_path", "/etc/passwd")
-             )
-
-    # quick_edit missing/blank prompt -> 400
-    assert %{status: 400} =
-             request(:post, url, ctx.owner, json: Map.put(base, "action", "quick_edit"))
-
-    assert %{status: 400} =
-             request(:post, url, ctx.owner,
-               json: Map.merge(base, %{"action" => "quick_edit", "prompt" => "   "})
-             )
-
-    # All 4 actions succeed with 201 and pass workspace file + whiteboard_edit_context
-    for {action, extra} <- [
-          {"remove_bg", %{}},
-          {"upscale", %{}},
-          {"split_layers", %{}},
-          {"quick_edit", %{"prompt" => "Change background to warm studio light"}}
-        ] do
-      payload =
-        base
-        |> Map.put("action", action)
-        |> Map.put("client_request_id", "wb-req-#{action}")
-        |> Map.merge(extra)
-
-      resp = request(:post, url, ctx.owner, json: payload)
-      assert resp.status == 201
-      assert is_binary(resp.body["task_id"])
-      assert resp.body["group_id"] == ctx.group_id
-      assert resp.body["board_id"] == "wb_edit_01"
-      assert resp.body["source_node_id"] == "n_01"
-      assert resp.body["action"] == action
-      assert is_binary(resp.body["title"]) and resp.body["title"] != ""
-    end
-
-    # Verify calls handed to SalixIM.ModelMentionTask.start_from_window/5
-    calls = FakeTaskStarter.calls()
-    assert length(calls) == 4
-
-    for call <- calls do
-      assert call.group_id == ctx.group_id
-      assert call.user_id == ctx.owner_user["id"]
-      assert call.asked[:text] =~ "(workspace file: #{upload_path})"
-      assert call.asked[:text] =~ "<whiteboard_edit_context "
-      assert call.asked[:text] =~ ~s(board_id="wb_edit_01")
-      assert call.asked[:text] =~ ~s(source_node_id="n_01")
-    end
-
-    # Idempotency on client_request_id returns same task_id
-    first = request(:post, url, ctx.owner, json: Map.put(base, "client_request_id", "idem-1"))
-    second = request(:post, url, ctx.owner, json: Map.put(base, "client_request_id", "idem-1"))
-    assert first.status == 201
-    assert second.status == 201
-    assert first.body["task_id"] == second.body["task_id"]
-  end
-
-  test "standard (personal) workspace supports full whiteboard CRUD and edit-tasks", %{
+  test "standard (personal) workspace supports full whiteboard CRUD", %{
     owner_user: owner_user,
     owner: owner_session
   } do
@@ -709,27 +577,9 @@ defmodule CommaWeb.WhiteboardsTest do
 
     assert put_resp.status == 200
     assert %{status: 200, body: %{"board" => ^board}} = request(:get, board_url, owner_session)
-
-    edit_url =
-      "/v1/comma/workspaces/#{personal_ws.id}/whiteboards/wb_personal_01/edit-tasks"
-
-    edit_resp =
-      request(:post, edit_url, owner_session,
-        json: %{
-          "client_request_id" => "personal-edit-1",
-          "action" => "upscale",
-          "source_node_id" => "n_01",
-          "source_file_path" => valid_upload_path("personal.png"),
-          "source_title" => "Personal Image"
-        }
-      )
-
-    assert edit_resp.status == 201
-    assert edit_resp.body["group_id"] == personal_ws.salix_group_id
-    assert edit_resp.body["title"] == "超清放大 · Personal Image"
   end
 
-  test "restricted sessions are rejected with 403 on all whiteboard read, write, delete, and edit-task routes",
+  test "restricted sessions are rejected with 403 on all whiteboard read, write, and delete routes",
        ctx do
     {:ok, restricted_session} =
       Accounts.create_session(ctx.owner_user["id"],
@@ -739,7 +589,6 @@ defmodule CommaWeb.WhiteboardsTest do
 
     list_url = "/v1/comma/groups/#{ctx.group_id}/whiteboards"
     board_url = "#{list_url}/wb_restricted_01"
-    edit_url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_restricted_01/edit-tasks"
     board = sample_board("wb_restricted_01")
 
     assert %{status: 200} =
@@ -758,16 +607,6 @@ defmodule CommaWeb.WhiteboardsTest do
              )
 
     assert %{status: 403} = request(:delete, board_url, restricted_session)
-
-    assert %{status: 403} =
-             request(:post, edit_url, restricted_session,
-               json: %{
-                 "client_request_id" => "restricted-edit-1",
-                 "action" => "remove_bg",
-                 "source_node_id" => "n_01",
-                 "source_file_path" => valid_upload_path("restricted.png")
-               }
-             )
   end
 
   test "image-ops enforces auth, agent_task ownership, parameter validation, and source file limits",
@@ -852,7 +691,48 @@ defmodule CommaWeb.WhiteboardsTest do
              request(:post, url, ctx.owner, json: Map.put(base, "action", "quick_edit"))
 
     assert %{status: 400} =
-             request(:post, url, ctx.owner, json: Map.put(base, "action", "split_layers"))
+             request(:post, url, ctx.owner,
+               json: Map.merge(base, %{"action" => "quick_edit", "prompt" => "   "})
+             )
+
+    assert %{status: 400} =
+             request(:post, url, ctx.owner, json: Map.put(base, "action", "invalid_action"))
+
+    split_res =
+      request(:post, url, ctx.owner,
+        json: Map.merge(base, %{"client_request_id" => "req_split_1", "action" => "split_layers"})
+      )
+
+    assert split_res.status == 200
+    assert split_res.body["action"] == "split_layers"
+    assert split_res.body["mime_type"] == "image/png"
+    assert String.ends_with?(split_res.body["name"], "-layer-foreground.png")
+
+    assert [
+             %{
+               "label" => "foreground",
+               "file_path" => fg_path,
+               "mime_type" => "image/png",
+               "name" => fg_name,
+               "size" => fg_size
+             },
+             %{
+               "label" => "background",
+               "file_path" => bg_path,
+               "mime_type" => "image/png",
+               "name" => bg_name,
+               "size" => bg_size
+             }
+           ] = split_res.body["layers"]
+
+    assert fg_path == split_res.body["file_path"]
+    assert fg_name == split_res.body["name"]
+    assert fg_size == split_res.body["size"]
+    assert String.ends_with?(bg_name, "-layer-background.png")
+    assert bg_path != fg_path
+    assert bg_size > 0
+    assert String.starts_with?(fg_path, "/uploads/")
+    assert String.starts_with?(bg_path, "/uploads/")
 
     assert %{status: 400} =
              request(:post, url, ctx.owner, json: Map.put(base, "source_node_id", ""))
@@ -1022,6 +902,396 @@ defmodule CommaWeb.WhiteboardsTest do
       assert call.identity[:billing_context]["billing_account_id"] == "acct_wb_test"
       assert call.identity[:billing_context]["entrypoint"] == "whiteboard_image_op"
     end
+
+    # Silent quick_edit passes user prompt directly to hosted runner and broadcasts reading -> working -> done
+    topic = Whiteboards.pubsub_topic(ctx.group_id, "wb_ops_01")
+    :ok = Phoenix.PubSub.subscribe(SalixWeb.PubSub, topic)
+    FakeImageOpRunner.reset_calls()
+
+    qe_resp =
+      request(:post, url, ctx.owner,
+        json: %{
+          "client_request_id" => "wb-op-quick-edit-1",
+          "task_conversation_id" => task_id,
+          "action" => "quick_edit",
+          "prompt" => "Replace background with dusk skyline",
+          "source_node_id" => "n_01",
+          "node_id" => "n_qe_placeholder",
+          "source_file_path" => upload_path,
+          "source_title" => "Cloak Coat"
+        }
+      )
+
+    assert qe_resp.status == 200
+    assert qe_resp.body["action"] == "quick_edit"
+    assert qe_resp.body["name"] == "Cloak-Coat-quick-edit.png"
+
+    assert [%{prompt: qe_prompt, opts: qe_opts}] = FakeImageOpRunner.calls()
+    assert qe_prompt =~ "Replace background with dusk skyline"
+    assert [%{data: ^source_bytes, mime_type: "image/png"}] = Keyword.get(qe_opts, :input_images)
+    assert Keyword.get(qe_opts, :aspect_ratio) == "1:1"
+    assert Keyword.get(qe_opts, :input_fidelity) == "high"
+
+    assert_received {:wb_ai_activity,
+                     %{
+                       "t" => "ai_activity",
+                       "id" => "wb-op-quick-edit-1",
+                       "seq" => 1,
+                       "phase" => "reading",
+                       "node_id" => "n_qe_placeholder"
+                     }}
+
+    assert_received {:wb_ai_activity,
+                     %{
+                       "t" => "ai_activity",
+                       "id" => "wb-op-quick-edit-1",
+                       "seq" => 2,
+                       "phase" => "working",
+                       "worker" => %{"kind" => "image_model", "label" => "gpt-image-1"}
+                     }}
+
+    assert_received {:wb_ai_activity,
+                     %{
+                       "t" => "ai_activity",
+                       "id" => "wb-op-quick-edit-1",
+                       "seq" => 3,
+                       "phase" => "done"
+                     }}
+  end
+
+  test "parse_image_dimensions derives aspect_ratio and OpenAI size for portrait PNG (1122x1402)" do
+    portrait_png =
+      <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 1122::32, 1402::32, 8, 6, 0, 0, 0,
+        0, 0, 0, 0>>
+
+    assert {:ok, 1122, 1402} = CommaWeb.Whiteboards.parse_image_dimensions(portrait_png)
+    assert CommaWeb.Whiteboards.aspect_ratio_for_dimensions(1122, 1402) == "4:5"
+    assert CommaWeb.Whiteboards.openai_size_for_dimensions(1122, 1402) == "1024x1536"
+
+    landscape_gif = <<"GIF89a", 1600::little-16, 900::little-16, 0, 0, 0>>
+    assert {:ok, 1600, 900} = CommaWeb.Whiteboards.parse_image_dimensions(landscape_gif)
+    assert CommaWeb.Whiteboards.aspect_ratio_for_dimensions(1600, 900) == "16:9"
+    assert CommaWeb.Whiteboards.openai_size_for_dimensions(1600, 900) == "1536x1024"
+  end
+
+  test "image-ops sends OpenAI transparent/high-fidelity options and portrait dimensions", ctx do
+    task_id = Ids.new_conversation_id()
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+
+    portrait_png =
+      <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 1122::32, 1402::32, 8, 6, 0, 0, 0,
+        0, 0, 0, 0>>
+
+    upload_path = valid_upload_path("portrait.png")
+    FakeSalixVfs.put_raw_file(ctx.group_id, upload_path, portrait_png)
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_openai_bg/image-ops"
+
+    FakeImageOpRunner.reset_calls()
+
+    resp =
+      request(:post, url, ctx.owner,
+        json: %{
+          "client_request_id" => "wb-op-openai-rmbg-1",
+          "task_conversation_id" => task_id,
+          "action" => "remove_bg",
+          "source_node_id" => "n_01",
+          "source_file_path" => upload_path
+        }
+      )
+
+    assert resp.status == 200
+    assert [%{opts: opts}] = FakeImageOpRunner.calls()
+    assert Keyword.get(opts, :background) == "transparent"
+    assert Keyword.get(opts, :input_fidelity) == "high"
+    assert Keyword.get(opts, :size) == "1024x1536"
+    assert Keyword.get(opts, :aspect_ratio) == "4:5"
+    assert [%{data: ^portrait_png, mime_type: "image/png"}] = Keyword.get(opts, :input_images)
+  end
+
+  test "image-ops detects true MIME from magic bytes and aligns input_images filename extension",
+       ctx do
+    task_id = Ids.new_conversation_id()
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_magic_mime/image-ops"
+
+    jpeg_bytes =
+      <<0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, "JFIF", 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 0xFF, 0xD9>>
+
+    jpeg_as_png_path = valid_upload_path("photo_misnamed.png")
+    FakeSalixVfs.put_raw_file(ctx.group_id, jpeg_as_png_path, jpeg_bytes)
+
+    FakeImageOpRunner.reset_calls()
+
+    resp_jpeg =
+      request(:post, url, ctx.owner,
+        json: %{
+          "client_request_id" => "wb-op-magic-jpeg-1",
+          "task_conversation_id" => task_id,
+          "action" => "quick_edit",
+          "prompt" => "warm lighting",
+          "source_node_id" => "n_01",
+          "source_file_path" => jpeg_as_png_path
+        }
+      )
+
+    assert resp_jpeg.status == 200
+    assert [%{opts: jpeg_opts}] = FakeImageOpRunner.calls()
+
+    assert [%{data: ^jpeg_bytes, mime_type: "image/jpeg", filename: jpeg_filename}] =
+             Keyword.get(jpeg_opts, :input_images)
+
+    assert jpeg_filename == Path.rootname(Path.basename(jpeg_as_png_path)) <> ".jpg"
+
+    webp_bytes = <<"RIFF", 16::little-32, "WEBP", "VP8 ", 4::little-32, 0, 0, 0, 0>>
+    webp_as_png_path = valid_upload_path("banner_misnamed.png")
+    FakeSalixVfs.put_raw_file(ctx.group_id, webp_as_png_path, webp_bytes)
+
+    FakeImageOpRunner.reset_calls()
+
+    resp_webp =
+      request(:post, url, ctx.owner,
+        json: %{
+          "client_request_id" => "wb-op-magic-webp-1",
+          "task_conversation_id" => task_id,
+          "action" => "upscale",
+          "source_node_id" => "n_02",
+          "source_file_path" => webp_as_png_path
+        }
+      )
+
+    assert resp_webp.status == 200
+    assert [%{opts: webp_opts}] = FakeImageOpRunner.calls()
+
+    assert [%{data: ^webp_bytes, mime_type: "image/webp", filename: webp_filename}] =
+             Keyword.get(webp_opts, :input_images)
+
+    assert webp_filename == Path.rootname(Path.basename(webp_as_png_path)) <> ".webp"
+
+    # Non-image path extensions are still rejected even if bytes look like PNG
+    pdf_path = valid_upload_path("doc.pdf")
+    FakeSalixVfs.put_raw_file(ctx.group_id, pdf_path, FakeImageOpRunner.png_bytes())
+
+    resp_pdf =
+      request(:post, url, ctx.owner,
+        json: %{
+          "client_request_id" => "wb-op-magic-pdf-1",
+          "task_conversation_id" => task_id,
+          "action" => "remove_bg",
+          "source_node_id" => "n_03",
+          "source_file_path" => pdf_path
+        }
+      )
+
+    assert resp_pdf.status == 400
+
+    # 0-byte source images are rejected before invoking the image model
+    empty_path = valid_upload_path("empty.png")
+    FakeSalixVfs.put_raw_file(ctx.group_id, empty_path, <<>>)
+    FakeImageOpRunner.reset_calls()
+
+    resp_empty =
+      request(:post, url, ctx.owner,
+        json: %{
+          "client_request_id" => "wb-op-magic-empty-1",
+          "task_conversation_id" => task_id,
+          "action" => "remove_bg",
+          "source_node_id" => "n_04",
+          "source_file_path" => empty_path
+        }
+      )
+
+    assert resp_empty.status == 400
+    assert resp_empty.body["error"] == "bad_request"
+    assert resp_empty.body["message"] =~ "source image is empty"
+    assert FakeImageOpRunner.calls() == []
+  end
+
+  test "image-ops uses chroma-key magenta prompt for Gemini remove_bg and keys true alpha via ffmpeg",
+       ctx do
+    task_id = Ids.new_conversation_id()
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+
+    gemini_cfg = %{
+      "provider" => "gemini",
+      "model" => "gemini-2.5-flash-image-preview",
+      "credential_scope" => "platform",
+      "provider_config" => %{"base_url" => "https://gemini.example.test"}
+    }
+
+    FakeMediaResolver.set_result({:ok, %{"image_config" => gemini_cfg}})
+
+    portrait_png =
+      <<137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, "IHDR", 1122::32, 1402::32, 8, 6, 0, 0, 0,
+        0, 0, 0, 0>>
+
+    upload_path = valid_upload_path("subject.png")
+    FakeSalixVfs.put_raw_file(ctx.group_id, upload_path, portrait_png)
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_gemini_bg/image-ops"
+
+    ffmpeg = System.find_executable("ffmpeg")
+
+    if is_binary(ffmpeg) do
+      # Generate a real 16x16 PNG: solid #FF00FF magenta background with a solid green 6x6 center box
+      tmp_dir =
+        Path.join(
+          System.tmp_dir!(),
+          "wb-ckey-test-#{SystemsRuntime.Proc.unique_integer([:positive])}"
+        )
+
+      File.mkdir_p!(tmp_dir)
+      on_exit(fn -> File.rm_rf!(tmp_dir) end)
+
+      magenta_png_path = Path.join(tmp_dir, "magenta_fg.png")
+
+      {_, 0} =
+        System.cmd(ffmpeg, [
+          "-nostdin",
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-y",
+          "-f",
+          "lavfi",
+          "-i",
+          "color=c=0xFF00FF:s=16x16:d=1",
+          "-vf",
+          "drawbox=x=5:y=5:w=6:h=6:color=0x00CC00:t=fill",
+          "-frames:v",
+          "1",
+          magenta_png_path
+        ])
+
+      magenta_png = File.read!(magenta_png_path)
+
+      FakeImageOpRunner.set_reply(
+        {:ok, %{b64: Base.encode64(magenta_png), mime_type: "image/png"}}
+      )
+
+      FakeImageOpRunner.reset_calls()
+
+      resp =
+        request(:post, url, ctx.owner,
+          json: %{
+            "client_request_id" => "wb-op-gemini-rmbg-1",
+            "task_conversation_id" => task_id,
+            "action" => "remove_bg",
+            "source_node_id" => "n_01",
+            "source_file_path" => upload_path
+          }
+        )
+
+      assert resp.status == 200
+      assert resp.body["mime_type"] == "image/png"
+
+      assert [%{prompt: prompt, opts: opts}] = FakeImageOpRunner.calls()
+      refute String.contains?(String.downcase(prompt), "transparent png")
+      assert String.contains?(prompt, "#FF00FF")
+      assert Keyword.get(opts, :aspect_ratio) == "4:5"
+      refute Keyword.has_key?(opts, :background)
+      refute Keyword.has_key?(opts, :input_fidelity)
+
+      stored_png = FakeSalixVfs.get_raw_file(ctx.group_id, resp.body["file_path"])
+      assert is_binary(stored_png) and stored_png != magenta_png
+      # PNG IHDR color type byte (offset 25) must be 6 (RGBA)
+      assert <<137, 80, 78, 71, 13, 10, 26, 10, 13::32, "IHDR", 16::32, 16::32, _bit_depth, 6,
+               _::binary>> = stored_png
+
+      # Decode raw RGBA pixels via ffmpeg and verify corner (0,0) has Alpha=0 and center (8,8) has Alpha=255
+      out_png_path = Path.join(tmp_dir, "out.png")
+      File.write!(out_png_path, stored_png)
+
+      {raw_rgba, 0} =
+        System.cmd(ffmpeg, [
+          "-nostdin",
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-i",
+          out_png_path,
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "rgba",
+          "-"
+        ])
+
+      assert byte_size(raw_rgba) == 16 * 16 * 4
+      <<_r0, _g0, _b0, corner_alpha, _::binary>> = raw_rgba
+      assert corner_alpha == 0
+
+      center_offset = (8 * 16 + 8) * 4
+      <<_::binary-size(center_offset), _rc, _gc, _bc, center_alpha, _::binary>> = raw_rgba
+      assert center_alpha == 255
+    else
+      FakeImageOpRunner.reset_calls()
+
+      resp =
+        request(:post, url, ctx.owner,
+          json: %{
+            "client_request_id" => "wb-op-gemini-rmbg-1",
+            "task_conversation_id" => task_id,
+            "action" => "remove_bg",
+            "source_node_id" => "n_01",
+            "source_file_path" => upload_path
+          }
+        )
+
+      assert resp.status == 200
+      assert [%{prompt: prompt, opts: opts}] = FakeImageOpRunner.calls()
+      refute String.contains?(String.downcase(prompt), "transparent png")
+      assert String.contains?(prompt, "#FF00FF")
+      assert Keyword.get(opts, :aspect_ratio) == "4:5"
+    end
+  end
+
+  test "image-ops split_layers executes foreground and background in parallel", ctx do
+    task_id = Ids.new_conversation_id()
+    FakeSalixVfs.put_conversation(ctx.group_id, task_id, %{"kind" => "agent_task"})
+
+    upload_path = valid_upload_path("layered.png")
+    FakeSalixVfs.put_raw_file(ctx.group_id, upload_path, FakeImageOpRunner.png_bytes())
+    url = "/v1/comma/workspaces/#{ctx.workspace.id}/whiteboards/wb_split_par/image-ops"
+
+    parent = SystemsRuntime.Proc.self()
+    {:ok, barrier} = Agent.start_link(fn -> [] end)
+
+    SystemsRuntime.put_env(:comma_web, :whiteboard_image_op_runner, fn _prompt, _opts, identity ->
+      round_id = identity[:round_id]
+      caller = SystemsRuntime.Proc.self()
+
+      waiters =
+        Agent.get_and_update(barrier, fn pids ->
+          next = [caller | pids]
+          {next, next}
+        end)
+
+      if length(waiters) == 2 do
+        Enum.each(waiters, &send(&1, :both_started))
+        send(parent, :parallel_overlap_confirmed)
+      end
+
+      receive do
+        :both_started -> :ok
+      end
+
+      {:ok,
+       %{b64: Base.encode64(FakeImageOpRunner.png_bytes() <> round_id), mime_type: "image/png"}}
+    end)
+
+    resp =
+      request(:post, url, ctx.owner,
+        json: %{
+          "client_request_id" => "wb-op-split-par-1",
+          "task_conversation_id" => task_id,
+          "action" => "split_layers",
+          "source_node_id" => "n_01",
+          "source_file_path" => upload_path
+        }
+      )
+
+    assert resp.status == 200
+    assert_received :parallel_overlap_confirmed
+    assert [%{"label" => "foreground"}, %{"label" => "background"}] = resp.body["layers"]
   end
 
   test "video-export enforces auth, task ownership, parameter bounds, path traversal defense, and 503 when ffmpeg missing",

@@ -1,5 +1,7 @@
 export * from "./schema";
 export * from "./camera";
+export * from "./geometry";
+export * from "./collab";
 export * from "./spatialGrid";
 export * from "./snap";
 export * from "./lodCache";

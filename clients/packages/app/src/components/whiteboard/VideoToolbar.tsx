@@ -66,6 +66,12 @@ function ToolbarDivider() {
   );
 }
 
+const VIDEO_TOOLBAR_IDLE_BUTTON_CLASSES =
+  "text-secondary [--comma-button-hover-bg:var(--color-bg-secondary-hover)] [--comma-button-hover-fg:var(--color-text-primary)] hover:bg-secondary-hover hover:text-primary active:bg-quaternary";
+
+const VIDEO_TOOLBAR_ACTIVE_BUTTON_CLASSES =
+  "bg-quaternary font-medium text-primary [--comma-button-hover-bg:var(--color-bg-quaternary)] [--comma-button-hover-fg:var(--color-text-primary)] hover:bg-quaternary";
+
 function VideoToolbarAction({
   label,
   icon,
@@ -88,10 +94,8 @@ function VideoToolbarAction({
     whiteboardToolbarButtonFocusClasses,
     showLabel && "text-sm",
     active === true
-      ? "bg-quaternary text-primary hover:bg-quaternary"
-      : showLabel
-        ? "text-primary"
-        : "text-secondary"
+      ? VIDEO_TOOLBAR_ACTIVE_BUTTON_CLASSES
+      : VIDEO_TOOLBAR_IDLE_BUTTON_CLASSES
   );
   const pressed = active === undefined ? {} : { "aria-pressed": active };
   if (showLabel) {
@@ -134,6 +138,10 @@ export interface VideoToolbarProps {
   isPlaying: boolean;
   isEditorOpen: boolean;
   isTrimmed: boolean;
+  hideAiActions?: boolean | undefined;
+  canExtractFrame?: boolean | undefined;
+  canSendToChat?: boolean | undefined;
+  canEditVideo?: boolean | undefined;
   isExporting?: boolean | undefined;
   isBusy?: boolean | undefined;
   onBarWidthChange?: ((width: number) => void) | undefined;
@@ -154,6 +162,10 @@ export const VideoToolbar = memo(function VideoToolbar({
   isPlaying,
   isEditorOpen,
   isTrimmed,
+  hideAiActions = false,
+  canExtractFrame = true,
+  canSendToChat = true,
+  canEditVideo = true,
   isExporting = false,
   isBusy = false,
   onBarWidthChange,
@@ -250,15 +262,17 @@ export const VideoToolbar = memo(function VideoToolbar({
         aria-label={messages.whiteboard_toolbar_aria()}
       >
         {/* Zone 1: Quick edit, Video editor */}
-        <VideoToolbarAction
-          label={messages.whiteboard_quick_edit()}
-          icon={<BubblePlusIcon />}
-          showLabel={!compact}
-          isDisabled={isBusy}
-          active={quickEditOpen}
-          testId="whiteboard-action-quick-edit"
-          onPress={() => setQuickEditOpen((v) => !v)}
-        />
+        {!hideAiActions ? (
+          <VideoToolbarAction
+            label={messages.whiteboard_quick_edit()}
+            icon={<BubblePlusIcon />}
+            showLabel={!compact}
+            isDisabled={isBusy}
+            active={quickEditOpen}
+            testId="whiteboard-action-quick-edit"
+            onPress={() => setQuickEditOpen((v) => !v)}
+          />
+        ) : null}
         <VideoToolbarAction
           label={messages.whiteboard_video_editor()}
           icon={<VideoIcon />}
@@ -272,14 +286,16 @@ export const VideoToolbar = memo(function VideoToolbar({
         <ToolbarDivider />
 
         {/* Zone 2: Extract frame, Download, Send to chat */}
-        <VideoToolbarAction
-          label={messages.whiteboard_video_extract_frame()}
-          icon={<CameraIcon />}
-          showLabel={false}
-          isDisabled={isBusy}
-          testId="whiteboard-video-extract-frame"
-          onPress={onExtractFrame}
-        />
+        {canExtractFrame ? (
+          <VideoToolbarAction
+            label={messages.whiteboard_video_extract_frame()}
+            icon={<CameraIcon />}
+            showLabel={false}
+            isDisabled={isBusy}
+            testId="whiteboard-video-extract-frame"
+            onPress={onExtractFrame}
+          />
+        ) : null}
         <VideoToolbarAction
           label={downloadLabel}
           icon={<DownloadIcon />}
@@ -288,18 +304,20 @@ export const VideoToolbar = memo(function VideoToolbar({
           testId="whiteboard-action-download"
           onPress={onDownload}
         />
-        <VideoToolbarAction
-          label={
-            isExporting
-              ? messages.whiteboard_video_exporting()
-              : messages.whiteboard_send_to_chat()
-          }
-          icon={<SendIcon />}
-          showLabel={false}
-          isDisabled={isBusy || isExporting}
-          testId="whiteboard-action-send-to-chat"
-          onPress={onSendToChat}
-        />
+        {canSendToChat ? (
+          <VideoToolbarAction
+            label={
+              isExporting
+                ? messages.whiteboard_video_exporting()
+                : messages.whiteboard_send_to_chat()
+            }
+            icon={<SendIcon />}
+            showLabel={false}
+            isDisabled={isBusy || isExporting}
+            testId="whiteboard-action-send-to-chat"
+            onPress={onSendToChat}
+          />
+        ) : null}
 
         <ToolbarDivider />
 
@@ -313,7 +331,8 @@ export const VideoToolbar = memo(function VideoToolbar({
               isDisabled={isBusy}
               iconLeading={<MoreHorizontalIcon />}
               className={cx(
-                "shrink-0 rounded-md text-secondary",
+                "shrink-0 rounded-md",
+                VIDEO_TOOLBAR_IDLE_BUTTON_CLASSES,
                 whiteboardToolbarButtonFocusClasses
               )}
               aria-label={messages.whiteboard_more_actions()}
@@ -347,7 +366,7 @@ export const VideoToolbar = memo(function VideoToolbar({
               >
                 {messages.whiteboard_duplicate_node()}
               </MenuItem>
-              {isTrimmed ? (
+              {canEditVideo && isTrimmed ? (
                 <MenuItem
                   id="reset-trim"
                   icon={<ResetIcon />}
@@ -371,7 +390,7 @@ export const VideoToolbar = memo(function VideoToolbar({
         </MenuTrigger>
       </div>
 
-      {quickEditOpen ? (
+      {!hideAiActions && quickEditOpen ? (
         <form
           className={`absolute left-1/2 flex w-80 max-w-[calc(100vw-24px)] -translate-x-1/2 items-center gap-xs rounded-xl p-xs group-data-[quick-edit=above]:bottom-full group-data-[quick-edit=above]:mb-md group-data-[quick-edit=below]:top-full group-data-[quick-edit=below]:mt-md ${whiteboardFloatingSurfaceClasses} ${whiteboardRaisedShadowClasses}`}
           data-testid="whiteboard-quick-edit-form"

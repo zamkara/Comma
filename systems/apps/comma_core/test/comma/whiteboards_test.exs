@@ -583,6 +583,84 @@ defmodule Comma.WhiteboardsTest do
       assert lock_msg =~ "locked"
     end
 
+    # Empty asset.file_path rejected when pending_task is nil, allowed when pending_task is active
+    empty_non_pending =
+      sample_board("wb_valid", %{
+        "nodes" => [
+          %{
+            "id" => "n_empty_non_pending",
+            "asset" => %{"file_path" => "", "mime_type" => "image/png"},
+            "pending_task" => nil
+          }
+        ]
+      })
+
+    assert {:error, {:bad_request, _}} =
+             Whiteboards.put(scope, "wb_valid", empty_non_pending, if_match: "none")
+
+    empty_pending =
+      sample_board("wb_pending_empty", %{
+        "nodes" => [
+          %{
+            "id" => "n_empty_pending",
+            "asset" => %{"file_path" => "", "mime_type" => "image/png"},
+            "pending_task" => %{
+              "task_id" => "tsk_1",
+              "action" => "quick_edit",
+              "status" => "running"
+            }
+          }
+        ]
+      })
+
+    assert {:ok, %{"board" => _saved}} =
+             Whiteboards.put(scope, "wb_pending_empty", empty_pending, if_match: "none")
+
+    # parse_hlc accepts "legacy" and "merge" non-empty actors
+    assert {:ok, {1_798_218_202_000, 0, "legacy"}} =
+             Whiteboards.parse_hlc("1798218202000:0000:legacy")
+
+    assert {:ok, {1_798_218_202_000, 3, "merge"}} =
+             Whiteboards.parse_hlc("1798218202000:0003:merge")
+
+    # Older tombstone does NOT kill node whose field_hlcs has a newer HLC,
+    # while tombstone >= max(node.hlc, field_hlcs) drops the zombie node.
+    now_ms = SystemsClock.system_time(:millisecond)
+    t_old = now_ms - 10_000
+    t_mid = now_ms - 5_000
+    t_new = now_ms - 1_000
+
+    hlc = fn ms, actor ->
+      "#{ms |> Integer.to_string() |> String.pad_leading(13, "0")}:0000:#{actor}"
+    end
+
+    tombstone_board =
+      sample_board("wb_tombstone_hlc", %{
+        "nodes" => [
+          %{
+            "id" => "n_saved_by_field_hlc",
+            "hlc" => hlc.(t_old, "legacy"),
+            "field_hlcs" => %{"rect" => hlc.(t_new, "merge")},
+            "asset" => %{"file_path" => valid_upload_path("kept.png")}
+          },
+          %{
+            "id" => "n_killed_by_tombstone",
+            "hlc" => hlc.(t_old, "legacy"),
+            "field_hlcs" => %{"rect" => hlc.(t_old, "actor_a")},
+            "asset" => %{"file_path" => valid_upload_path("dead.png")}
+          }
+        ],
+        "tombstones" => %{
+          "n_saved_by_field_hlc" => %{"hlc" => hlc.(t_mid, "actor_b"), "deleted_at_ms" => t_mid},
+          "n_killed_by_tombstone" => %{"hlc" => hlc.(t_mid, "actor_b"), "deleted_at_ms" => t_mid}
+        }
+      })
+
+    assert {:ok, %{"board" => saved_tomb}} =
+             Whiteboards.put(scope, "wb_tombstone_hlc", tombstone_board, if_match: "none")
+
+    assert Enum.map(saved_tomb["nodes"], & &1["id"]) == ["n_saved_by_field_hlc"]
+
     # Payload > 2 MiB rejected with :file_too_large
     huge_title = String.duplicate("a", 2 * 1024 * 1024 + 100)
 
@@ -593,5 +671,67 @@ defmodule Comma.WhiteboardsTest do
                sample_board("wb_valid", %{"title" => huge_title}),
                if_match: "none"
              )
+  end
+
+  test "validates node.video.poster_path and matches it in board_references_upload_path?", %{
+    scope: scope
+  } do
+    poster_path = valid_upload_path("video-poster.png")
+    video_path = valid_upload_path("clip.mp4")
+
+    for bad_video <- [
+          "not-an-object",
+          %{"poster_path" => "../etc/passwd"},
+          %{"poster_path" => "/uploads/short-poster.png"},
+          %{"poster_path" => 123}
+        ] do
+      bad_board =
+        sample_board("wb_bad_video", %{
+          "nodes" => [
+            %{
+              "id" => "n_bad_video",
+              "kind" => "video",
+              "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+              "video" => bad_video
+            }
+          ]
+        })
+
+      assert {:error, {:bad_request, msg}} =
+               Whiteboards.put(scope, "wb_bad_video", bad_board, if_match: "none")
+
+      assert msg =~ "video"
+    end
+
+    valid_board =
+      sample_board("wb_valid_video", %{
+        "nodes" => [
+          %{
+            "id" => "n_video_1",
+            "kind" => "video",
+            "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+            "video" => %{"poster_path" => poster_path, "duration_ms" => 5_000}
+          },
+          %{
+            "id" => "n_video_empty_poster",
+            "kind" => "video",
+            "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+            "video" => %{"poster_path" => ""}
+          },
+          %{
+            "id" => "n_video_nil_poster",
+            "kind" => "video",
+            "asset" => %{"file_path" => video_path, "mime_type" => "video/mp4"},
+            "video" => %{"poster_path" => nil}
+          }
+        ]
+      })
+
+    assert {:ok, %{"board" => saved}} =
+             Whiteboards.put(scope, "wb_valid_video", valid_board, if_match: "none")
+
+    assert Whiteboards.board_references_upload_path?(saved, poster_path)
+    assert Whiteboards.board_references_upload_path?(saved, video_path)
+    refute Whiteboards.board_references_upload_path?(saved, valid_upload_path("other.png"))
   end
 end

@@ -9,6 +9,8 @@ struct MessageExtras: View {
     /// Tasks presented under this message (1–2 cards or 3+ list view).
     var taskPresentation: ChatTaskPresentation? = nil
     var store: CommaStore? = nil
+    /// The Workspace of the page the message is on.
+    var workspace: Workspace? = nil
     var people: PeopleModel? = nil
     /// Current Task summary for a referenced id, from the task list or subscribed summaries.
     var taskSummary: ((String) -> TaskSummary?)?
@@ -50,13 +52,37 @@ struct MessageExtras: View {
                     )
                     .frame(maxWidth: 560, alignment: .leading)
                     .padding(.trailing, message.isUser ? 0 : 12)
+                    if taskPresentation.mode == .cards {
+                        let existingMiniAppIDs = Set(message.miniApps.map(\.appID))
+                        ForEach(taskPresentation.tasks) { item in
+                            if let summary = taskSummary?(item.conversationID),
+                               let miniApp = summary.miniApp,
+                               !existingMiniAppIDs.contains(miniApp.appID) {
+                                if miniApp.latestVersion > 0 {
+                                    let card = MiniAppCardValue(
+                                        appID: miniApp.appID,
+                                        version: miniApp.latestVersion,
+                                        name: miniApp.name.isEmpty ? String(localized: "Comma App") : miniApp.name,
+                                        summary: "",
+                                        conversationID: item.conversationID
+                                    )
+                                    MiniAppChatCard(app: card) { openMiniApp?(card) }
+                                        .disabled(openMiniApp == nil)
+                                } else if summary.bucket == .inProgress {
+                                    MiniAppBuildingCard(name: miniApp.name, status: summary.progressLabel)
+                                }
+                            }
+                        }
+                    }
                 }
                 ForEach(message.dynamicUIs) { ui in
-                    DynamicUIChatCard(ui: ui, disabled: openDynamicUI == nil || !ui.isSupported) {
-                        openDynamicUI?(ui)
+                    if let store, let workspace {
+                        DynamicUITranscriptCard(ui: ui, store: store, workspace: workspace, width: availableWidth,
+                                                open: openDynamicUI.map { open in { open(ui) } })
+                            .frame(maxWidth: 560, alignment: .leading)
+                    } else {
+                        DynamicUIChatCard(ui: ui, disabled: true, open: {}).padding(.trailing, 42)
                     }
-                    .frame(maxWidth: 560, alignment: .leading)
-                    .padding(.trailing, message.isUser ? 0 : 42)
                 }
                 ForEach(message.miniApps) { app in
                     MiniAppChatCard(app: app) { openMiniApp?(app) }.disabled(openMiniApp == nil)

@@ -56,8 +56,8 @@ export interface FloatingToolbarAnchor {
   viewportH: number;
 }
 
-/** Space the board pill keeps at the top-left, and the HUD pills at the bottom. */
-const TOOLBAR_TOP_INSET = 52;
+/** Top canvas margin and bottom space kept clear for the HUD dock. */
+const TOOLBAR_TOP_INSET = 12;
 const TOOLBAR_BOTTOM_INSET = 92;
 const TOOLBAR_GAP_ABOVE_SELECTION = 66;
 
@@ -80,7 +80,7 @@ const QUICK_EDIT_SPACE = 48;
 
 /**
  * Where the quick edit field opens for a bar at `top`: above the bar when it
- * fits under the board breadcrumb, so it covers neither the selection nor its
+ * fits within the canvas top margin, so it covers neither the selection nor its
  * neighbours; else below the bar.
  */
 export function quickEditPlacement(top: number): "above" | "below" {
@@ -97,7 +97,13 @@ export interface FloatingToolbarProps {
   selectedCount: number;
   canCrop: boolean;
   canResetCrop?: boolean | undefined;
+  /** Hides AI editing actions (Quick edit, Remove BG, Upscale, Split layers) for External Email Guests. */
+  hideAiActions?: boolean | undefined;
+  /** Shows the "Send to Chat" button only when the host surface supports staging selections. */
+  canSendToChat?: boolean | undefined;
   isBusy?: boolean | undefined;
+  /** Monotonic token incremented when an external trigger (e.g. context menu) opens Quick edit. */
+  quickEditRequestToken?: number | undefined;
   outerRef?: RefObject<HTMLDivElement | null> | undefined;
   onBarWidthChange?: ((width: number) => void) | undefined;
   onEditAction: (action: WhiteboardEditAction, prompt?: string) => void;
@@ -119,6 +125,12 @@ function ToolbarDivider() {
   );
 }
 
+const TOOLBAR_IDLE_BUTTON_CLASSES =
+  "text-secondary [--comma-button-hover-bg:var(--color-bg-secondary-hover)] [--comma-button-hover-fg:var(--color-text-primary)] hover:bg-secondary-hover hover:text-primary active:bg-quaternary";
+
+const TOOLBAR_ACTIVE_BUTTON_CLASSES =
+  "bg-quaternary font-medium text-primary [--comma-button-hover-bg:var(--color-bg-quaternary)] [--comma-button-hover-fg:var(--color-text-primary)] hover:bg-quaternary";
+
 /**
  * A 32px action in the bar (8px corners, concentric with the bar's 12px
  * corners and 4px padding). Labelled actions collapse to an icon with a
@@ -129,7 +141,7 @@ function ToolbarAction({
   icon,
   showLabel,
   isDisabled,
-  emphasized = false,
+  active,
   testId,
   onPress,
 }: {
@@ -137,7 +149,7 @@ function ToolbarAction({
   icon: ReactNode;
   showLabel: boolean;
   isDisabled: boolean;
-  emphasized?: boolean;
+  active?: boolean;
   testId: string;
   onPress: () => void;
 }) {
@@ -145,10 +157,9 @@ function ToolbarAction({
     "shrink-0 rounded-md",
     whiteboardToolbarButtonFocusClasses,
     showLabel && "text-sm",
-    emphasized
-      ? "bg-quaternary font-medium text-primary hover:bg-quaternary"
-      : "text-secondary"
+    active === true ? TOOLBAR_ACTIVE_BUTTON_CLASSES : TOOLBAR_IDLE_BUTTON_CLASSES
   );
+  const pressed = active === undefined ? {} : { "aria-pressed": active };
   if (showLabel) {
     return (
       <Button
@@ -158,6 +169,7 @@ function ToolbarAction({
         iconLeading={icon}
         className={className}
         data-testid={testId}
+        {...pressed}
         onPress={onPress}
       >
         {label}
@@ -175,6 +187,7 @@ function ToolbarAction({
         className={className}
         aria-label={label}
         data-testid={testId}
+        {...pressed}
         onPress={onPress}
       />
     </Tooltip>
@@ -191,7 +204,10 @@ export const FloatingToolbar = memo(function FloatingToolbar({
   selectedCount,
   canCrop,
   canResetCrop = false,
+  hideAiActions = false,
+  canSendToChat = true,
   isBusy = false,
+  quickEditRequestToken,
   outerRef,
   onBarWidthChange,
   onEditAction,
@@ -250,6 +266,13 @@ export const FloatingToolbar = memo(function FloatingToolbar({
     setQuickEditOpen(false);
   }, [selectedCount]);
 
+  // Open inline prompt when triggered externally (e.g. canvas card context menu)
+  useEffect(() => {
+    if (quickEditRequestToken && quickEditRequestToken > 0) {
+      setQuickEditOpen(true);
+    }
+  }, [quickEditRequestToken]);
+
   const handleQuickEditSubmit = (event: FormEvent) => {
     event.preventDefault();
     const trimmed = prompt.trim();
@@ -266,7 +289,8 @@ export const FloatingToolbar = memo(function FloatingToolbar({
 
   const showResetCrop = Boolean(single && canResetCrop && onResetCrop);
   const canvasItems = Boolean(onDuplicate || showResetCrop);
-  const hasOverflow = single || canvasItems || Boolean(onDelete);
+  const showSplitLayers = single && !hideAiActions;
+  const hasOverflow = showSplitLayers || canvasItems || Boolean(onDelete);
 
   return (
     <div
@@ -290,32 +314,36 @@ export const FloatingToolbar = memo(function FloatingToolbar({
       >
         {single ? (
           <>
-            <ToolbarAction
-              label={messages.whiteboard_quick_edit()}
-              icon={<BubblePlusIcon />}
-              showLabel
-              emphasized
-              isDisabled={isBusy}
-              testId="whiteboard-action-quick-edit"
-              onPress={() => setQuickEditOpen((v) => !v)}
-            />
-            <ToolbarAction
-              label={messages.whiteboard_remove_bg()}
-              icon={<RemoveBackgroundIcon />}
-              showLabel={!compact}
-              isDisabled={isBusy}
-              testId="whiteboard-action-remove-bg"
-              onPress={() => onEditAction("remove_bg")}
-            />
-            <ToolbarAction
-              label={messages.whiteboard_upscale()}
-              icon={<HdIcon />}
-              showLabel={!compact}
-              isDisabled={isBusy}
-              testId="whiteboard-action-upscale"
-              onPress={() => onEditAction("upscale")}
-            />
-            <ToolbarDivider />
+            {!hideAiActions ? (
+              <>
+                <ToolbarAction
+                  label={messages.whiteboard_quick_edit()}
+                  icon={<BubblePlusIcon />}
+                  showLabel
+                  active={quickEditOpen}
+                  isDisabled={isBusy}
+                  testId="whiteboard-action-quick-edit"
+                  onPress={() => setQuickEditOpen((v) => !v)}
+                />
+                <ToolbarAction
+                  label={messages.whiteboard_remove_bg()}
+                  icon={<RemoveBackgroundIcon />}
+                  showLabel={!compact}
+                  isDisabled={isBusy}
+                  testId="whiteboard-action-remove-bg"
+                  onPress={() => onEditAction("remove_bg")}
+                />
+                <ToolbarAction
+                  label={messages.whiteboard_upscale()}
+                  icon={<HdIcon />}
+                  showLabel={!compact}
+                  isDisabled={isBusy}
+                  testId="whiteboard-action-upscale"
+                  onPress={() => onEditAction("upscale")}
+                />
+                <ToolbarDivider />
+              </>
+            ) : null}
             {canCrop ? (
               <ToolbarAction
                 label={messages.whiteboard_crop()}
@@ -337,14 +365,16 @@ export const FloatingToolbar = memo(function FloatingToolbar({
           testId="whiteboard-action-download"
           onPress={onDownload}
         />
-        <ToolbarAction
-          label={messages.whiteboard_send_to_chat()}
-          icon={<SendIcon />}
-          showLabel={false}
-          isDisabled={isBusy}
-          testId="whiteboard-action-send-to-chat"
-          onPress={onSendToChat}
-        />
+        {canSendToChat ? (
+          <ToolbarAction
+            label={messages.whiteboard_send_to_chat()}
+            icon={<SendIcon />}
+            showLabel={false}
+            isDisabled={isBusy}
+            testId="whiteboard-action-send-to-chat"
+            onPress={onSendToChat}
+          />
+        ) : null}
 
         {hasOverflow ? (
           <>
@@ -358,7 +388,8 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                   isDisabled={isBusy}
                   iconLeading={<MoreHorizontalIcon />}
                   className={cx(
-                    "shrink-0 rounded-md text-secondary",
+                    "shrink-0 rounded-md",
+                    TOOLBAR_IDLE_BUTTON_CLASSES,
                     whiteboardToolbarButtonFocusClasses
                   )}
                   aria-label={messages.whiteboard_more_actions()}
@@ -376,7 +407,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                     else if (key === "delete") onDelete?.();
                   }}
                 >
-                  {single ? (
+                  {showSplitLayers ? (
                     <MenuItem
                       id="split-layers"
                       icon={<LayersTwoIcon />}
@@ -385,7 +416,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                       {messages.whiteboard_split_layers()}
                     </MenuItem>
                   ) : null}
-                  {single && canvasItems ? <MenuSeparator /> : null}
+                  {showSplitLayers && canvasItems ? <MenuSeparator /> : null}
                   {onDuplicate ? (
                     <MenuItem
                       id="duplicate"
@@ -407,7 +438,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
                   ) : null}
                   {onDelete ? (
                     <>
-                      {single || canvasItems ? <MenuSeparator /> : null}
+                      {showSplitLayers || canvasItems ? <MenuSeparator /> : null}
                       <MenuItem
                         id="delete"
                         icon={<TrashCanIcon />}

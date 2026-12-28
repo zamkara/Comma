@@ -10,6 +10,7 @@
 import { uiClock, type CancelUiTimer } from "@comma/ui/clock";
 import { isReducedMotionEnabled } from "@comma/ui/tokens";
 import { easeSmoothOut, viewportWorldBounds, worldToScreen } from "./camera";
+import { computeFailedCardLabelLayout } from "./geometry";
 import type { WhiteboardEngine } from "./fsm";
 import { selectLodTier, type LodEntry, type LodImageCache } from "./lodCache";
 import {
@@ -18,6 +19,7 @@ import {
   formatVideoTime,
   isDarkCanvasBackground,
   isFullCrop,
+  isLocalUploadPlaceholder,
   resolveCanvasBackground,
   type WhiteboardNode,
 } from "./schema";
@@ -59,6 +61,15 @@ export interface WhiteboardRendererOptions {
   isVideoPlaying?: () => boolean;
   /** True while the card's hover player shows its own time. */
   hidesDurationPill?: (nodeId: string) => boolean;
+  /** Returns live remote drag overrides for nodes held first by a remote peer. */
+  getRemoteCardOverrides?: () => Map<
+    string,
+    { x: number; y: number; w: number; h: number }
+  >;
+  /** Returns in-memory virtual skeleton placeholder nodes for Chat-driven AI activities. */
+  getVirtualNodes?: () => readonly WhiteboardNode[];
+  /** The card a flight from the chat is still bringing: loaded, but not drawn yet. */
+  getHiddenNodeId?: () => string | null;
   onFrameDrawn?: () => void;
   /** Makes the skeleton shader's offscreen canvas; tests pass `() => null` for the Canvas2D look. */
   createShaderCanvas?: () => HTMLCanvasElement | null;
@@ -66,6 +77,8 @@ export interface WhiteboardRendererOptions {
 
 const SELECTION_BLUE = "#0D99FF";
 const GUIDE_RED = "#FF4D4F";
+/** The selection frame of a card that just landed fades in over this long. */
+const LANDED_CHROME_FADE_MS = 140;
 const HANDLE_SIZE = 8;
 const HANDLE_RADIUS = 1.5;
 const LABEL_FONT =
@@ -175,6 +188,11 @@ export class WhiteboardRenderer {
     | undefined;
   private readonly isVideoPlaying: (() => boolean) | undefined;
   private readonly hidesDurationPill: ((nodeId: string) => boolean) | undefined;
+  private readonly getRemoteCardOverrides:
+    | (() => Map<string, { x: number; y: number; w: number; h: number }>)
+    | undefined;
+  private readonly getVirtualNodes: (() => readonly WhiteboardNode[]) | undefined;
+  private readonly getHiddenNodeId: (() => string | null) | undefined;
   private readonly onFrameDrawn: (() => void) | undefined;
   private theme: WhiteboardTheme;
   private labels: WhiteboardRendererLabels;
@@ -185,12 +203,16 @@ export class WhiteboardRenderer {
   private height = 600;
   private dpr = 1;
   private renderedFrameCount = 0;
+  private hiddenNodeId: string | null = null;
+  private landedAtMs: number | null = null;
   private readonly createShaderCanvas: (() => HTMLCanvasElement | null) | undefined;
   /** Made on the first running skeleton or reveal; freed by `dispose`. */
   private skeletonShader: WhiteboardSkeletonShader | null = null;
   private frameBgHex = "#EFEFF2";
   private frameIsDark = false;
   private frameReducedMotion: boolean | null = null;
+  /** Monotonic timestamp (ms) sampled per frame for skeleton wave/reveal flow (aligned with ChatImageGeneratingCard). */
+  private frameSkeletonNowMs = 0;
   private readonly skeletonParams: SkeletonDrawParams = {
     nodeId: "",
     nowMs: 0,
@@ -217,6 +239,9 @@ export class WhiteboardRenderer {
     this.getVideoElement = options.getVideoElement;
     this.isVideoPlaying = options.isVideoPlaying;
     this.hidesDurationPill = options.hidesDurationPill;
+    this.getRemoteCardOverrides = options.getRemoteCardOverrides;
+    this.getVirtualNodes = options.getVirtualNodes;
+    this.getHiddenNodeId = options.getHiddenNodeId;
     this.onFrameDrawn = options.onFrameDrawn;
     this.createShaderCanvas = options.createShaderCanvas;
   }
@@ -253,7 +278,7 @@ export class WhiteboardRenderer {
   ): SkeletonDrawParams {
     const p = this.skeletonParams;
     p.nodeId = node.id;
-    p.nowMs = nowMs;
+    p.nowMs = this.frameSkeletonNowMs;
     p.w = sw;
     p.h = sh;
     p.dpr = this.dpr;
@@ -360,20 +385,47 @@ export class WhiteboardRenderer {
     this.requestDraw();
   }
 
+  private syncBackingStoreSize(): void {
+    if (!this.canvas) return;
+    const targetW = Math.round(this.width * this.dpr);
+    const targetH = Math.round(this.height * this.dpr);
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+    }
+  }
+
   resize(width: number, height: number, dpr = 1): void {
     if (width <= 0 || height <= 0) return;
+    const nextDpr = Math.max(1, Math.min(4, dpr));
+    const targetW = Math.round(width * nextDpr);
+    const targetH = Math.round(height * nextDpr);
+    if (
+      this.width === width &&
+      this.height === height &&
+      this.dpr === nextDpr &&
+      (!this.canvas ||
+        (this.canvas.width === targetW && this.canvas.height === targetH))
+    ) {
+      return;
+    }
     this.width = width;
     this.height = height;
-    this.dpr = Math.max(1, Math.min(4, dpr));
-    if (this.canvas) {
-      const targetW = Math.round(this.width * this.dpr);
-      const targetH = Math.round(this.height * this.dpr);
-      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
-        this.canvas.width = targetW;
-        this.canvas.height = targetH;
-      }
-    }
+    this.dpr = nextDpr;
     this.engine.setViewportSize(width, height);
+    if (this.ctx) {
+      this.cancelFrame?.();
+      this.cancelFrame = null;
+      this.renderFrame(uiClock.now(), uiClock.monotonic());
+      if (
+        this.engine.isAnimating() ||
+        this.landedAtMs !== null ||
+        this.isVideoPlaying?.()
+      ) {
+        this.requestDraw();
+      }
+      return;
+    }
     this.requestDraw();
   }
 
@@ -383,32 +435,58 @@ export class WhiteboardRenderer {
   requestDraw(): void {
     if (this.cancelFrame !== null) return;
     if (typeof requestAnimationFrame !== "function") {
-      this.renderFrame(uiClock.now());
+      this.renderFrame(uiClock.now(), uiClock.monotonic());
       return;
     }
     // Frames read the UI clock's wall time, the same time base the springs
     // start on (`startCameraSpringTo(..., uiClock.now())`); the platform's
     // frame timestamp is monotonic and would never reach a spring's start.
+    // Skeleton wave animation samples `uiClock.monotonic()` (aligned with
+    // `ChatImageGeneratingCard`).
     this.cancelFrame = uiClock.frame(() => {
       this.cancelFrame = null;
-      this.renderFrame(uiClock.now());
-      if (this.engine.isAnimating() || this.isVideoPlaying?.()) {
+      this.renderFrame(uiClock.now(), uiClock.monotonic());
+      if (
+        this.engine.isAnimating() ||
+        this.landedAtMs !== null ||
+        this.isVideoPlaying?.()
+      ) {
         this.requestDraw();
       }
     });
+  }
+
+  /** True when the card's picture is decoded, or it has none to decode. */
+  hasNodePixels(node: WhiteboardNode): boolean {
+    if (node.pending_task) return true;
+    if (node.kind === "video" && !node.video?.poster_path) return true;
+    const cam = this.engine.getRestingCamera();
+    const tier = selectLodTier(node.w * cam.zoom, node.h * cam.zoom, this.dpr);
+    return this.lodCache.getBest(assetKeyOf(node), tier) !== null;
   }
 
   /**
    * Renders one complete frame synchronously (can also be called directly in
    * deterministic benchmarks or offscreen tests).
    */
-  renderFrame(nowMs: number): void {
+  renderFrame(nowMs: number, skeletonNowMs = uiClock.monotonic()): void {
     const ctx = this.ctx;
     if (!ctx) return;
 
+    this.syncBackingStoreSize();
+    this.frameSkeletonNowMs = skeletonNowMs;
     this.engine.tick(nowMs);
     this.renderedFrameCount += 1;
     this.onFrameDrawn?.();
+
+    const hiddenNodeId = this.getHiddenNodeId?.() ?? null;
+    if (this.hiddenNodeId !== null && hiddenNodeId === null) this.landedAtMs = nowMs;
+    this.hiddenNodeId = hiddenNodeId;
+    const landedP =
+      this.landedAtMs === null
+        ? 1
+        : Math.min(1, Math.max(0, (nowMs - this.landedAtMs) / LANDED_CHROME_FADE_MS));
+    if (landedP >= 1) this.landedAtMs = null;
 
     const cam = this.engine.getCamera();
     const canvasSettings = this.engine.getCanvasSettings();
@@ -434,7 +512,18 @@ export class WhiteboardRenderer {
 
     // 2. Visible nodes sorted by z_index (birth-peeling nodes render behind their source)
     const viewBounds = viewportWorldBounds(cam, w, h);
-    const allNodes = this.engine.getRenderNodes();
+    const rawNodes = this.engine.getRenderNodes();
+    const virtualNodes = this.getVirtualNodes?.() ?? [];
+    const combinedNodes =
+      virtualNodes.length > 0 ? [...rawNodes, ...virtualNodes] : rawNodes;
+    const remoteOverrides = this.getRemoteCardOverrides?.();
+    const allNodes =
+      remoteOverrides && remoteOverrides.size > 0
+        ? combinedNodes.map((n) => {
+            const ov = remoteOverrides.get(n.id);
+            return ov ? { ...n, x: ov.x, y: ov.y, w: ov.w, h: ov.h } : n;
+          })
+        : combinedNodes;
     const visible: WhiteboardNode[] = [];
     const nodeById = new Map<string, WhiteboardNode>();
     for (let i = 0; i < allNodes.length; i++) {
@@ -482,7 +571,10 @@ export class WhiteboardRenderer {
 
     // 4. Selection chrome (skip while cropping)
     if (!cropSession) {
+      ctx.save();
+      ctx.globalAlpha = landedP;
       this.drawSelectionChrome(ctx, allNodes, cam);
+      ctx.restore();
     }
 
     // 5. Marquee selection box
@@ -585,7 +677,9 @@ export class WhiteboardRenderer {
     const sh = node.h * cam.zoom;
 
     // Pending AI task card / error card
+    const hidden = node.id === this.hiddenNodeId;
     if (node.pending_task) {
+      if (hidden) return;
       if (birth) {
         ctx.save();
         ctx.globalAlpha *= birthAlpha;
@@ -596,10 +690,10 @@ export class WhiteboardRenderer {
           ctx.scale(birthScale, birthScale);
           ctx.translate(-cx, -cy);
         }
-        this.drawPendingTaskCard(ctx, node, sx, sy, sw, sh, cam.zoom, nowMs, palette);
+        this.drawPendingTaskCard(ctx, node, sx, sy, sw, sh, cam, nowMs, palette);
         ctx.restore();
       } else {
-        this.drawPendingTaskCard(ctx, node, sx, sy, sw, sh, cam.zoom, nowMs, palette);
+        this.drawPendingTaskCard(ctx, node, sx, sy, sw, sh, cam, nowMs, palette);
       }
       return;
     }
@@ -624,6 +718,9 @@ export class WhiteboardRenderer {
         () => this.requestDraw()
       );
     }
+
+    // Its picture is asked for above, so it is there when the flight lands.
+    if (hidden) return;
 
     const videoReady = Boolean(videoEl && videoEl.readyState >= 2);
     if (reveal && !videoReady) {
@@ -817,12 +914,16 @@ export class WhiteboardRenderer {
     sy: number,
     sw: number,
     sh: number,
-    zoom: number,
+    cam: { x: number; y: number; zoom: number },
     nowMs: number,
     palette: ThemePalette
   ): void {
-    const radius = Math.max(2, Math.min(12, 12 * zoom));
+    const radius = Math.max(2, Math.min(12, 12 * cam.zoom));
     if (node.pending_task!.status !== "failed") {
+      if (isLocalUploadPlaceholder(node)) {
+        this.drawUploadLoadingCard(ctx, node, sx, sy, sw, sh, radius, nowMs);
+        return;
+      }
       this.drawSkeletonCard(
         ctx,
         node,
@@ -855,16 +956,101 @@ export class WhiteboardRenderer {
     ctx.strokeStyle = palette.failedBorder;
     ctx.lineWidth = 0.5;
     ctx.stroke();
-    if (sw >= 72 && sh >= 32) {
+
+    const labelLayout = computeFailedCardLabelLayout(sw, sh);
+    if (labelLayout.visible) {
       ctx.font = LABEL_FONT;
       ctx.textBaseline = "middle";
       ctx.textAlign = "center";
       ctx.fillStyle = palette.failedText;
       ctx.fillText(
-        truncateText(ctx, this.pendingLabel(node), sw - 32),
+        truncateText(ctx, this.pendingLabel(node), Math.max(24, sw - 20)),
         sx + sw * 0.5,
-        sy + sh * 0.5 + 0.5
+        sy + labelLayout.textZoneH * 0.5 + 0.5
       );
+    }
+    ctx.restore();
+  }
+
+  /**
+   * Standard neutral upload loading card for drag-and-drop / clipboard paste:
+   * - If the local preview image is already decoded in `lodCache`, draws the
+   *   real image immediately at its true aspect ratio under a light scrim + thin spinner.
+   * - Otherwise draws a subtle neutral card with a 1px border + centered thin spinner.
+   * Never uses the AI image-generation skeleton shader.
+   */
+  private drawUploadLoadingCard(
+    ctx: CanvasRenderingContext2D,
+    node: WhiteboardNode,
+    sx: number,
+    sy: number,
+    sw: number,
+    sh: number,
+    radius: number,
+    nowMs: number
+  ): void {
+    const previewKey = node.asset.file_path || node.id;
+    const desiredTier = selectLodTier(sw, sh, this.dpr);
+    const previewEntry = this.lodCache.getBest(previewKey, desiredTier);
+    if (!previewEntry && !this.lodCache.hasTier(previewKey, desiredTier)) {
+      const localBlob = this.lodCache.getBlob(previewKey);
+      if (localBlob) {
+        this.lodCache.requestTier(
+          previewKey,
+          desiredTier,
+          async () => localBlob,
+          () => this.requestDraw()
+        );
+      }
+    }
+
+    ctx.save();
+    if (previewEntry) {
+      ctx.drawImage(previewEntry.image, sx, sy, sw, sh);
+      ctx.fillStyle = "rgba(0, 0, 0, 0.22)";
+      ctx.fillRect(sx, sy, sw, sh);
+    } else {
+      roundRectPath(ctx, sx, sy, sw, sh, radius);
+      ctx.fillStyle = this.frameIsDark ? "#232528" : "#F5F5F7";
+      ctx.fill();
+      roundRectPath(
+        ctx,
+        sx + 0.5,
+        sy + 0.5,
+        Math.max(0, sw - 1),
+        Math.max(0, sh - 1),
+        radius
+      );
+      ctx.strokeStyle = this.frameIsDark
+        ? "rgba(255, 255, 255, 0.10)"
+        : "rgba(0, 0, 0, 0.08)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+
+    if (sw >= 32 && sh >= 32) {
+      const cx = sx + sw * 0.5;
+      const cy = sy + sh * 0.5;
+      const r = Math.max(7, Math.min(11, Math.min(sw, sh) * 0.09));
+      const angle = ((nowMs % 900) / 900) * Math.PI * 2;
+      ctx.lineWidth = 1.75;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.strokeStyle = previewEntry
+        ? "rgba(255, 255, 255, 0.28)"
+        : this.frameIsDark
+          ? "rgba(255, 255, 255, 0.14)"
+          : "rgba(0, 0, 0, 0.10)";
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, angle, angle + Math.PI * 1.35);
+      ctx.strokeStyle = previewEntry
+        ? "rgba(255, 255, 255, 0.92)"
+        : this.frameIsDark
+          ? "rgba(255, 255, 255, 0.65)"
+          : "rgba(0, 0, 0, 0.45)";
+      ctx.stroke();
     }
     ctx.restore();
   }
@@ -978,7 +1164,7 @@ export class WhiteboardRenderer {
 
     // Hover outline on unselected node
     const hoveredId = this.engine.getHoveredId();
-    if (hoveredId && !selectedIds.has(hoveredId)) {
+    if (hoveredId && hoveredId !== this.hiddenNodeId && !selectedIds.has(hoveredId)) {
       const hovered = allNodes.find((n) => n.id === hoveredId);
       if (hovered) {
         const hsx = hovered.x * cam.zoom + cam.x;
@@ -995,6 +1181,7 @@ export class WhiteboardRenderer {
     }
 
     if (selected.length === 0) return;
+    if (selected.some((n) => n.id === this.hiddenNodeId)) return;
     if (selected.length === 1 && this.engine.getNodeBirthAnim(selected[0]!.id)) {
       return;
     }
@@ -1027,19 +1214,30 @@ export class WhiteboardRenderer {
     ctx.strokeRect(bx, by, bw, bh);
 
     // 4 square corner handles (8x8 screen px, white fill, 1.5px #0D99FF stroke, 1.5px radius)
-    const half = HANDLE_SIZE * 0.5;
-    const corners: Array<[number, number]> = [
-      [bx, by],
-      [bx + bw, by],
-      [bx, by + bh],
-      [bx + bw, by + bh],
+    // Hovered or actively dragged handle gets subtle Figma-style +2px emphasis.
+    const highlightedHandle =
+      selected.length === 1
+        ? (this.engine.getActiveResizeHandle() ?? this.engine.getHoveredResizeHandle())
+        : null;
+    const singleId = selected.length === 1 ? selected[0]!.id : null;
+    const corners: Array<["nw" | "ne" | "sw" | "se", number, number]> = [
+      ["nw", bx, by],
+      ["ne", bx + bw, by],
+      ["sw", bx, by + bh],
+      ["se", bx + bw, by + bh],
     ];
-    for (const [cx, cy] of corners) {
-      roundRectPath(ctx, cx - half, cy - half, HANDLE_SIZE, HANDLE_SIZE, HANDLE_RADIUS);
+    for (const [handleKey, cx, cy] of corners) {
+      const emphasized =
+        highlightedHandle !== null &&
+        highlightedHandle.nodeId === singleId &&
+        highlightedHandle.handle === handleKey;
+      const size = emphasized ? HANDLE_SIZE + 2 : HANDLE_SIZE;
+      const half = size * 0.5;
+      roundRectPath(ctx, cx - half, cy - half, size, size, HANDLE_RADIUS);
       ctx.fillStyle = "#FFFFFF";
       ctx.fill();
       ctx.strokeStyle = SELECTION_BLUE;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = emphasized ? 2 : 1.5;
       ctx.stroke();
     }
 
@@ -1137,18 +1335,23 @@ export class WhiteboardRenderer {
     ctx.strokeRect(cx, cy, cw, ch);
 
     // Corner handles
-    const handlePts: Array<[number, number]> = [
-      [cx, cy],
-      [cx + cw, cy],
-      [cx, cy + ch],
-      [cx + cw, cy + ch],
+    const activeCropHandle =
+      this.engine.getCropSession()?.activeHandle ?? this.engine.getHoveredCropHandle();
+    const handlePts: Array<["nw" | "ne" | "sw" | "se", number, number]> = [
+      ["nw", cx, cy],
+      ["ne", cx + cw, cy],
+      ["sw", cx, cy + ch],
+      ["se", cx + cw, cy + ch],
     ];
-    for (const [hx, hy] of handlePts) {
-      roundRectPath(ctx, hx - 4, hy - 4, 8, 8, 1.5);
+    for (const [handleKey, hx, hy] of handlePts) {
+      const emphasized = activeCropHandle === handleKey;
+      const size = emphasized ? HANDLE_SIZE + 2 : HANDLE_SIZE;
+      const half = size * 0.5;
+      roundRectPath(ctx, hx - half, hy - half, size, size, HANDLE_RADIUS);
       ctx.fillStyle = "#FFFFFF";
       ctx.fill();
       ctx.strokeStyle = SELECTION_BLUE;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = emphasized ? 2 : 1.5;
       ctx.stroke();
     }
     ctx.restore();
